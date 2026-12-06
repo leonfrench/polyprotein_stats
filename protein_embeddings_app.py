@@ -1,6 +1,13 @@
-from concurrent.futures import ThreadPoolExecutor
-import gc
 import os
+
+# Prevent OpenBLAS/OMP from spawning excessive thread pools on low-vCPU containers
+# (e.g., Streamlit Community Cloud) before NumPy/SciPy are imported.
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "2")
+os.environ.setdefault("OMP_NUM_THREADS", "2")
+os.environ.setdefault("MKL_NUM_THREADS", "2")
+
+import gc
+import time
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -69,8 +76,16 @@ CELLGEMMA_PARTS = (
 CELLGEMMA_UMAP_FILE = "CellGemma_E4B.gene_symbols.UMAP.csv"
 PROPORTIONS_FILE = "gene_symbol_summarized_proportions.csv"
 
-BF16_CHUNK_SIZE = 1024
-CV_MAX_WORKERS = 2
+
+def _cpu_info_str():
+    cpu_count = os.cpu_count()
+    affinity = None
+    if hasattr(os, "sched_getaffinity"):
+        try:
+            affinity = len(os.sched_getaffinity(0))
+        except OSError:
+            affinity = None
+    return f"cpu_count={cpu_count}, sched_affinity={affinity}"
 
 
 @st.cache_data
@@ -79,129 +94,116 @@ def get_file_with_cache(filename):
 
 
 @st.cache_resource
-def load_cellgemma_bf16_embeddings():
-    """Load split lossless BF16 (uint16) embeddings once into a single shared read-only array.
+def load_cellgemma_embeddings():
+    """Load split lossless BF16 shards once into a single shared read-only float32 matrix.
 
-    Keeping one uint16 matrix (~101 MB for 19,721 x 2,560) in cache_resource avoids
-    pandas float64 DataFrame duplication (~404 MB per copy) and keeps Streamlit Cloud
-    memory comfortably within the 1 GB container limit.
+    Pre-filters to genes overlapping proportions (~18,846 x 2,560, ~193 MB float32) and
+    decodes BF16 -> float32 once at load time so classification runs direct BLAS SGEMV
+    without per-iteration BF16 decoding or float64 upcasts.
     """
+    t0 = time.perf_counter()
+    proportions_df = get_file_with_cache(PROPORTIONS_FILE)
+    prop_genes = set(proportions_df["gene_symbol"])
+
     part_paths = [os.path.join(embedding_file_path_processed, p) for p in CELLGEMMA_PARTS]
-    gene_chunks = []
+    masks = []
+    kept_genes = []
     total_rows = 0
     dim = None
 
     for path in part_paths:
         with np.load(path) as data:
             g = data["gene_symbol"]
-            shape = data["embeddings_bf16"].shape
-            gene_chunks.append(g)
-            total_rows += shape[0]
-            dim = shape[1]
+            mask = np.isin(g, list(prop_genes))
+            masks.append(mask)
+            kept_genes.append(g[mask])
+            total_rows += int(mask.sum())
+            dim = data["embeddings_bf16"].shape[1]
 
-    genes = np.concatenate(gene_chunks)
-    matrix_u16 = np.empty((total_rows, dim), dtype=np.uint16)
+    genes = np.concatenate(kept_genes)
+    matrix_f32 = np.empty((total_rows, dim), dtype=np.float32)
     pos = 0
-    for path in part_paths:
+    for path, mask in zip(part_paths, masks):
         with np.load(path) as data:
-            block = data["embeddings_bf16"]
-            matrix_u16[pos : pos + len(block)] = block
-            pos += len(block)
+            sub = data["embeddings_bf16"][mask]
+            k = len(sub)
+            u32 = matrix_f32[pos : pos + k].view(np.uint32)
+            u32[:] = sub
+            u32 <<= 16
+            pos += k
 
-    # Ensure deterministic alphabetical ordering by gene_symbol
+    # Ensure deterministic alphabetical order matching proportions
     if not np.all(genes[:-1] <= genes[1:]):
         order = np.argsort(genes)
         genes = genes[order]
-        matrix_u16 = np.ascontiguousarray(matrix_u16[order])
+        matrix_f32 = np.ascontiguousarray(matrix_f32[order])
 
-    matrix_u16.setflags(write=False)
+    matrix_f32.setflags(write=False)
     gene_to_row = {str(g): i for i, g in enumerate(genes)}
     gc.collect()
-    return genes, gene_to_row, matrix_u16
-
-
-def _decode_bf16_inplace(src_u16, dst_f32):
-    """Exact IEEE-754 BF16 (uint16) -> float32 decode into a reusable scratch buffer."""
-    u32 = dst_f32.view(np.uint32)
-    u32[:] = src_u16
-    u32 <<= 16
-
-
-def fit_l2_logreg_bf16(
-    matrix_u16,
-    row_indices,
-    y_bin,
-    C=1.0,
-    chunk_size=BF16_CHUNK_SIZE,
-    max_iter=100,
-    gtol=1e-4,
-):
-    """Memory-efficient L2-regularized logistic regression (L-BFGS-B) over BF16 rows.
-
-    Minimizes sum_i log(1 + exp(-y_i (x_i^T w + b))) + (1 / (2C)) ||w||_2^2 using
-    chunked BF16 -> float32 matvecs (~10 MB scratch buffer per worker) without ever
-    materializing a float64 copy of the 2,560-d feature matrix.
-    """
-    n_tr = len(row_indices)
-    d = matrix_u16.shape[1]
-    y_tr = np.asarray(y_bin, dtype=np.float64)
-    y_signed = 2.0 * y_tr - 1.0
-    inv_c = 1.0 / C
-    buf = np.empty((min(chunk_size, n_tr), d), dtype=np.float32)
-
-    # Check if row_indices is a contiguous slice to avoid fancy-index copies
-    is_contiguous = n_tr > 0 and (row_indices[-1] - row_indices[0] + 1 == n_tr) and bool(
-        np.all(np.diff(row_indices) == 1)
+    elapsed = time.perf_counter() - t0
+    print(
+        f"[cellgemma] Loaded embeddings {matrix_f32.shape} {matrix_f32.dtype} "
+        f"({matrix_f32.nbytes / 1e6:.1f} MB) in {elapsed:.2f}s ({_cpu_info_str()})",
+        flush=True,
     )
-    start_row = int(row_indices[0]) if is_contiguous else 0
+    return genes, gene_to_row, matrix_f32
+
+
+def fit_l2_logreg_f32(X_f32, y_bin, train_idx=None, C=1.0, max_iter=100, gtol=1e-2):
+    """Fast, zero-copy L2-regularized logistic regression (L-BFGS-B) on a float32 matrix.
+
+    Uses direct float32 BLAS SGEMV (no sklearn float64 upcast) and warm-starts the
+    intercept to the training log-odds so L-BFGS-B converges in ~17 iterations.
+    """
+    n, d = X_f32.shape
+    y_f64 = np.asarray(y_bin, dtype=np.float64)
+    y_f32 = y_f64.astype(np.float32)
+    y_signed = 2.0 * y_f64 - 1.0
+
+    if train_idx is None:
+        mask_f32 = None
+        mask_f64 = None
+        n_pos = float(y_f64.sum())
+        n_neg = float(n - n_pos)
+    else:
+        mask_f32 = np.zeros(n, dtype=np.float32)
+        mask_f32[train_idx] = 1.0
+        mask_f64 = mask_f32.astype(np.float64)
+        n_pos = float(y_f64[train_idx].sum())
+        n_neg = float(len(train_idx) - n_pos)
+
+    inv_c = 1.0 / C
+    x0 = np.zeros(d + 1, dtype=np.float64)
+    x0[d] = np.log(max(n_pos, 0.5) / max(n_neg, 0.5))
 
     def fun_and_grad(params):
         w = params[:d].astype(np.float32)
         b = params[d]
-        loss = 0.5 * inv_c * float(np.dot(params[:d], params[:d]))
-        grad_w = np.zeros(d, dtype=np.float64)
-        grad_b = 0.0
-        for s in range(0, n_tr, chunk_size):
-            e = min(s + chunk_size, n_tr)
-            m = e - s
-            src = (
-                matrix_u16[start_row + s : start_row + e]
-                if is_contiguous
-                else matrix_u16[row_indices[s:e]]
+        z = X_f32.dot(w).astype(np.float64) + b
+        sample_loss = np.logaddexp(0.0, -y_signed * z)
+        if mask_f64 is None:
+            loss = 0.5 * inv_c * float(np.dot(params[:d], params[:d])) + float(sample_loss.sum())
+            r = expit(z).astype(np.float32) - y_f32
+        else:
+            loss = 0.5 * inv_c * float(np.dot(params[:d], params[:d])) + float(
+                np.dot(mask_f64, sample_loss)
             )
-            _decode_bf16_inplace(src, buf[:m])
-            z = buf[:m].dot(w).astype(np.float64) + b
-            loss += float(np.logaddexp(0.0, -y_signed[s:e] * z).sum())
-            r = (expit(z) - y_tr[s:e]).astype(np.float32)
-            grad_w += buf[:m].T.dot(r).astype(np.float64)
-            grad_b += float(r.sum())
-        grad_w += inv_c * params[:d]
+            r = mask_f32 * (expit(z).astype(np.float32) - y_f32)
+        gw = X_f32.T.dot(r).astype(np.float64) + inv_c * params[:d]
         grad = np.empty(d + 1, dtype=np.float64)
-        grad[:d] = grad_w
-        grad[d] = grad_b
+        grad[:d] = gw
+        grad[d] = float(r.sum())
         return loss, grad
 
     res = minimize(
         fun_and_grad,
-        np.zeros(d + 1, dtype=np.float64),
+        x0,
         method="L-BFGS-B",
         jac=True,
-        options={"maxiter": max_iter, "gtol": gtol, "ftol": 64 * np.finfo(float).eps},
+        options={"maxiter": max_iter, "gtol": gtol, "ftol": 1e-9},
     )
-    return res.x[:d].astype(np.float32), float(res.x[d])
-
-
-def predict_proba_bf16(matrix_u16, row_indices, w, b, chunk_size=BF16_CHUNK_SIZE):
-    n = len(row_indices)
-    d = matrix_u16.shape[1]
-    out = np.empty(n, dtype=np.float64)
-    buf = np.empty((min(chunk_size, n), d), dtype=np.float32)
-    for s in range(0, n, chunk_size):
-        e = min(s + chunk_size, n)
-        m = e - s
-        _decode_bf16_inplace(matrix_u16[row_indices[s:e]], buf[:m])
-        out[s:e] = expit(buf[:m].dot(w).astype(np.float64) + b)
-    return out
+    return res.x[:d].astype(np.float32), float(res.x[d]), int(res.nit)
 
 
 @st.cache_data
@@ -262,15 +264,20 @@ def compute_aa_enrichment(target_genes_key, background_genes_key):
 
 @st.cache_data
 def run_cv_classification(target_genes_key, background_genes_key, n_splits=4):
-    _, gene_to_row, matrix_u16 = load_cellgemma_bf16_embeddings()
+    t_total = time.perf_counter()
+    all_genes, gene_to_row, matrix_f32 = load_cellgemma_embeddings()
     proportions_df = get_file_with_cache(PROPORTIONS_FILE)
 
     bg_sorted = list(background_genes_key)
     tgt_set = set(target_genes_key)
-
-    emb_row_indices = np.array([gene_to_row[g] for g in bg_sorted], dtype=np.int64)
     y_bool = np.array([g in tgt_set for g in bg_sorted], dtype=bool)
-    y_float = y_bool.astype(np.float64)
+
+    # Zero-copy when using full default background; compact slice only for custom subsets
+    if len(bg_sorted) == len(all_genes):
+        X_bg = matrix_f32
+    else:
+        bg_indices = np.array([gene_to_row[g] for g in bg_sorted], dtype=np.int64)
+        X_bg = np.ascontiguousarray(matrix_f32[bg_indices])
 
     props_sub = (
         proportions_df[proportions_df["gene_symbol"].isin(set(bg_sorted))]
@@ -282,45 +289,85 @@ def run_cv_classification(target_genes_key, background_genes_key, n_splits=4):
     skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=1)
     splits = list(skf.split(np.zeros(len(y_bool)), y_bool))
 
-    def _run_embedding_fold(split_pair):
-        train_idx, test_idx = split_pair
-        w, b = fit_l2_logreg_bf16(matrix_u16, emb_row_indices[train_idx], y_float[train_idx])
-        probs = predict_proba_bf16(matrix_u16, emb_row_indices[test_idx], w, b)
+    auc_scores = []
+    auprc_scores = []
+    auc_scores_proportions = []
+    best_predicted_genes = []
+
+    emb_total_s = 0.0
+    prop_total_s = 0.0
+    print(
+        f"[cellgemma] Starting {n_splits}-fold CV: n_bg={len(bg_sorted)}, n_pos={int(y_bool.sum())}, "
+        f"dim={X_bg.shape[1]} ({_cpu_info_str()})",
+        flush=True,
+    )
+
+    for fold_i, (train_idx, test_idx) in enumerate(splits, start=1):
+        t_emb = time.perf_counter()
+        w, b, nit = fit_l2_logreg_f32(X_bg, y_bool, train_idx=train_idx)
+        probs = expit(X_bg[test_idx].dot(w).astype(np.float64) + b)
+        dt_emb = time.perf_counter() - t_emb
+        emb_total_s += dt_emb
+
         auc = float(roc_auc_score(y_bool[test_idx], probs))
         auprc = float(average_precision_score(y_bool[test_idx], probs))
         top_gene = str(bg_sorted[int(test_idx[int(np.argmax(probs))])])
-        return auc, auprc, top_gene
+        auc_scores.append(auc)
+        auprc_scores.append(auprc)
+        best_predicted_genes.append(top_gene)
 
-    max_workers = min(CV_MAX_WORKERS, n_splits, os.cpu_count() or 1)
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        emb_fold_results = list(executor.map(_run_embedding_fold, splits))
-
-    auc_scores = [r[0] for r in emb_fold_results]
-    auprc_scores = [r[1] for r in emb_fold_results]
-    best_predicted_genes = [r[2] for r in emb_fold_results]
-
-    auc_scores_proportions = []
-    for train_idx, test_idx in splits:
+        t_prop = time.perf_counter()
         model = LogisticRegression()
         model.fit(x_props[train_idx], y_bool[train_idx])
         probs_prop = model.predict_proba(x_props[test_idx])[:, 1]
-        auc_scores_proportions.append(float(roc_auc_score(y_bool[test_idx], probs_prop)))
+        dt_prop = time.perf_counter() - t_prop
+        prop_total_s += dt_prop
+        auc_prop = float(roc_auc_score(y_bool[test_idx], probs_prop))
+        auc_scores_proportions.append(auc_prop)
 
+        print(
+            f"[cellgemma] Fold {fold_i}/{n_splits}: emb={dt_emb:.2f}s ({nit} iters, AUC={auc:.4f}), "
+            f"prop={dt_prop:.2f}s (AUC={auc_prop:.4f})",
+            flush=True,
+        )
+
+    total_s = time.perf_counter() - t_total
+    print(
+        f"[cellgemma] Classification CV complete in {total_s:.2f}s "
+        f"(embeddings={emb_total_s:.2f}s, proportions={prop_total_s:.2f}s, "
+        f"mean_AUC={np.mean(auc_scores):.4f})",
+        flush=True,
+    )
+    timing = {
+        "total_s": total_s,
+        "embeddings_s": emb_total_s,
+        "proportions_s": prop_total_s,
+    }
     gc.collect()
-    return auc_scores, auprc_scores, auc_scores_proportions, best_predicted_genes
+    return auc_scores, auprc_scores, auc_scores_proportions, best_predicted_genes, timing
 
 
 @st.cache_data
 def build_genome_wide_predictions_csv(target_genes_key, background_genes_key, mode):
+    t0 = time.perf_counter()
     bg_sorted = list(background_genes_key)
     tgt_set = set(target_genes_key)
     y_bool = np.array([g in tgt_set for g in bg_sorted], dtype=bool)
 
     if mode == "embeddings":
-        _, gene_to_row, matrix_u16 = load_cellgemma_bf16_embeddings()
-        emb_row_indices = np.array([gene_to_row[g] for g in bg_sorted], dtype=np.int64)
-        w, b = fit_l2_logreg_bf16(matrix_u16, emb_row_indices, y_bool.astype(np.float64))
-        probs_true = predict_proba_bf16(matrix_u16, emb_row_indices, w, b)
+        all_genes, gene_to_row, matrix_f32 = load_cellgemma_embeddings()
+        if len(bg_sorted) == len(all_genes):
+            X_bg = matrix_f32
+        else:
+            bg_indices = np.array([gene_to_row[g] for g in bg_sorted], dtype=np.int64)
+            X_bg = np.ascontiguousarray(matrix_f32[bg_indices])
+        w, b, nit = fit_l2_logreg_f32(X_bg, y_bool, train_idx=None)
+        probs_true = expit(X_bg.dot(w).astype(np.float64) + b)
+        print(
+            f"[cellgemma] Full-dataset embeddings fit ({nit} iters) + CSV built in "
+            f"{time.perf_counter() - t0:.2f}s",
+            flush=True,
+        )
     else:
         proportions_df = get_file_with_cache(PROPORTIONS_FILE)
         props_sub = (
@@ -332,6 +379,11 @@ def build_genome_wide_predictions_csv(target_genes_key, background_genes_key, mo
         model = LogisticRegression()
         model.fit(x_props, y_bool)
         probs_true = model.predict_proba(x_props)[:, 1]
+        print(
+            f"[cellgemma] Full-dataset proportions fit + CSV built in "
+            f"{time.perf_counter() - t0:.2f}s",
+            flush=True,
+        )
 
     probas = pd.DataFrame(
         {
@@ -344,7 +396,7 @@ def build_genome_wide_predictions_csv(target_genes_key, background_genes_key, mo
 
 
 # Load cached shared resources
-all_gene_symbols, _, _ = load_cellgemma_bf16_embeddings()
+all_gene_symbols, _, _ = load_cellgemma_embeddings()
 embedding_UMAP = get_file_with_cache(CELLGEMMA_UMAP_FILE)
 proportions = get_file_with_cache(PROPORTIONS_FILE)
 
@@ -390,7 +442,7 @@ The default gene list is from the [Lindbohm et al.](https://alz-journals.onlinel
 
 target_genes = {g.strip() for g in target_genes_text.splitlines() if g.strip()}
 
-background_matrices_genes = set(all_gene_symbols.tolist()).intersection(proportions["gene_symbol"])
+background_matrices_genes = set(all_gene_symbols.tolist())
 
 if background_genes_text.strip() == "":
     background_genes = background_matrices_genes
@@ -442,8 +494,8 @@ if (
     and (len(background_genes_found) - len(target_genes_found)) >= n_splits
 ):
     with st.spinner("Running 4-fold cross-validation on 2,560-d CellGemma-E4B embeddings..."):
-        auc_scores, auprc_scores, auc_scores_proportions, fold_top_genes = run_cv_classification(
-            target_genes_key, background_genes_key, n_splits=n_splits
+        auc_scores, auprc_scores, auc_scores_proportions, fold_top_genes, cv_timing = (
+            run_cv_classification(target_genes_key, background_genes_key, n_splits=n_splits)
         )
 
     best_predicted_genes_all = set(fold_top_genes)
@@ -476,7 +528,7 @@ if (
 
 To test if the input proteins can be discriminated from the background proteins based on their residue proportions (plus length) and
 learned CellGemma-E4B embeddings, we train and evaluate an L2-regularized logistic regression model (4-fold stratified cross-validation,
-C=1.0, chunked BF16 L-BFGS-B optimization). Given that the input genes are typically much fewer than the background genes, we report the AUC statistic.
+C=1.0, float32 L-BFGS-B optimization). Given that the input genes are typically much fewer than the background genes, we report the AUC statistic.
 
 """
     )
@@ -492,6 +544,10 @@ C=1.0, chunked BF16 L-BFGS-B optimization). Given that the input genes are typic
     )
     st.markdown(
         f"The difference between the AUC values from the complex embeddings and simple proportions is {measures['gain over proportions']:.2g} (p-value = **{measures['AUC proportions vrs embeddings pvalue']:.2g}**, paired t-test)."
+    )
+    st.caption(
+        f"4-fold CV runtime: {cv_timing['total_s']:.2f}s "
+        f"(embeddings: {cv_timing['embeddings_s']:.2f}s, proportions: {cv_timing['proportions_s']:.2f}s)"
     )
 
     st.write("More statistics from the classification tests are in the below dictionary:")
