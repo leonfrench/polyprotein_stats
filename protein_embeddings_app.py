@@ -1,23 +1,24 @@
+from concurrent.futures import ThreadPoolExecutor
 import gc
-import time
-import seaborn as sns
-import matplotlib.pyplot as plt
-import streamlit as st
-import pandas as pd
-import functools
-import numpy as np
-import os, random
-from datetime import datetime
-from sklearn.metrics import f1_score, average_precision_score, roc_auc_score
-from sklearn.model_selection import StratifiedKFold
-from sklearn.linear_model import LogisticRegression
-from sklearn.preprocessing import StandardScaler
+import os
 
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import seaborn as sns
+import streamlit as st
 from scipy import stats as scistats
+from scipy.optimize import minimize
+from scipy.special import expit
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import average_precision_score, roc_auc_score
+from sklearn.model_selection import StratifiedKFold
 from statsmodels.stats import multitest
+
 try:
-    from bokeh.plotting import figure
     from bokeh.models import CustomJS, HoverTool
+    from bokeh.plotting import figure
+
     has_bokeh = True
     bokeh_import_error = None
 except Exception as e:
@@ -26,6 +27,7 @@ except Exception as e:
 
 try:
     from streamlit_bokeh import streamlit_bokeh
+
     has_streamlit_bokeh = True
     streamlit_bokeh_import_error = None
 except Exception as e:
@@ -54,63 +56,305 @@ table.gene-prop-table th, table.gene-prop-table td { white-space: nowrap; }
 table.gene-prop-table th { text-align: left; }
 </style>
 """,
-    unsafe_allow_html=True
+    unsafe_allow_html=True,
 )
 
-embedding_file_path_processed = os.path.join(os.path.dirname(__file__), 'data', 'processed')
+embedding_file_path_processed = os.path.join(os.path.dirname(__file__), "data", "processed")
 
-#cache the file loading to speed things up
+CELLGEMMA_PARTS = (
+    "CellGemma_E4B.gene_symbols.bf16.part1.npz",
+    "CellGemma_E4B.gene_symbols.bf16.part2.npz",
+    "CellGemma_E4B.gene_symbols.bf16.part3.npz",
+)
+CELLGEMMA_UMAP_FILE = "CellGemma_E4B.gene_symbols.UMAP.csv"
+PROPORTIONS_FILE = "gene_symbol_summarized_proportions.csv"
+
+BF16_CHUNK_SIZE = 1024
+CV_MAX_WORKERS = 2
+
+
 @st.cache_data
 def get_file_with_cache(filename):
-    df = pd.read_csv(os.path.join(embedding_file_path_processed, filename))
-    return df
+    return pd.read_csv(os.path.join(embedding_file_path_processed, filename))
 
-# the Llama embeddings are stored as two row-wise chunks
+
+@st.cache_resource
+def load_cellgemma_bf16_embeddings():
+    """Load split lossless BF16 (uint16) embeddings once into a single shared read-only array.
+
+    Keeping one uint16 matrix (~101 MB for 19,721 x 2,560) in cache_resource avoids
+    pandas float64 DataFrame duplication (~404 MB per copy) and keeps Streamlit Cloud
+    memory comfortably within the 1 GB container limit.
+    """
+    part_paths = [os.path.join(embedding_file_path_processed, p) for p in CELLGEMMA_PARTS]
+    gene_chunks = []
+    total_rows = 0
+    dim = None
+
+    for path in part_paths:
+        with np.load(path) as data:
+            g = data["gene_symbol"]
+            shape = data["embeddings_bf16"].shape
+            gene_chunks.append(g)
+            total_rows += shape[0]
+            dim = shape[1]
+
+    genes = np.concatenate(gene_chunks)
+    matrix_u16 = np.empty((total_rows, dim), dtype=np.uint16)
+    pos = 0
+    for path in part_paths:
+        with np.load(path) as data:
+            block = data["embeddings_bf16"]
+            matrix_u16[pos : pos + len(block)] = block
+            pos += len(block)
+
+    # Ensure deterministic alphabetical ordering by gene_symbol
+    if not np.all(genes[:-1] <= genes[1:]):
+        order = np.argsort(genes)
+        genes = genes[order]
+        matrix_u16 = np.ascontiguousarray(matrix_u16[order])
+
+    matrix_u16.setflags(write=False)
+    gene_to_row = {str(g): i for i, g in enumerate(genes)}
+    gc.collect()
+    return genes, gene_to_row, matrix_u16
+
+
+def _decode_bf16_inplace(src_u16, dst_f32):
+    """Exact IEEE-754 BF16 (uint16) -> float32 decode into a reusable scratch buffer."""
+    u32 = dst_f32.view(np.uint32)
+    u32[:] = src_u16
+    u32 <<= 16
+
+
+def fit_l2_logreg_bf16(
+    matrix_u16,
+    row_indices,
+    y_bin,
+    C=1.0,
+    chunk_size=BF16_CHUNK_SIZE,
+    max_iter=100,
+    gtol=1e-4,
+):
+    """Memory-efficient L2-regularized logistic regression (L-BFGS-B) over BF16 rows.
+
+    Minimizes sum_i log(1 + exp(-y_i (x_i^T w + b))) + (1 / (2C)) ||w||_2^2 using
+    chunked BF16 -> float32 matvecs (~10 MB scratch buffer per worker) without ever
+    materializing a float64 copy of the 2,560-d feature matrix.
+    """
+    n_tr = len(row_indices)
+    d = matrix_u16.shape[1]
+    y_tr = np.asarray(y_bin, dtype=np.float64)
+    y_signed = 2.0 * y_tr - 1.0
+    inv_c = 1.0 / C
+    buf = np.empty((min(chunk_size, n_tr), d), dtype=np.float32)
+
+    # Check if row_indices is a contiguous slice to avoid fancy-index copies
+    is_contiguous = n_tr > 0 and (row_indices[-1] - row_indices[0] + 1 == n_tr) and bool(
+        np.all(np.diff(row_indices) == 1)
+    )
+    start_row = int(row_indices[0]) if is_contiguous else 0
+
+    def fun_and_grad(params):
+        w = params[:d].astype(np.float32)
+        b = params[d]
+        loss = 0.5 * inv_c * float(np.dot(params[:d], params[:d]))
+        grad_w = np.zeros(d, dtype=np.float64)
+        grad_b = 0.0
+        for s in range(0, n_tr, chunk_size):
+            e = min(s + chunk_size, n_tr)
+            m = e - s
+            src = (
+                matrix_u16[start_row + s : start_row + e]
+                if is_contiguous
+                else matrix_u16[row_indices[s:e]]
+            )
+            _decode_bf16_inplace(src, buf[:m])
+            z = buf[:m].dot(w).astype(np.float64) + b
+            loss += float(np.logaddexp(0.0, -y_signed[s:e] * z).sum())
+            r = (expit(z) - y_tr[s:e]).astype(np.float32)
+            grad_w += buf[:m].T.dot(r).astype(np.float64)
+            grad_b += float(r.sum())
+        grad_w += inv_c * params[:d]
+        grad = np.empty(d + 1, dtype=np.float64)
+        grad[:d] = grad_w
+        grad[d] = grad_b
+        return loss, grad
+
+    res = minimize(
+        fun_and_grad,
+        np.zeros(d + 1, dtype=np.float64),
+        method="L-BFGS-B",
+        jac=True,
+        options={"maxiter": max_iter, "gtol": gtol, "ftol": 64 * np.finfo(float).eps},
+    )
+    return res.x[:d].astype(np.float32), float(res.x[d])
+
+
+def predict_proba_bf16(matrix_u16, row_indices, w, b, chunk_size=BF16_CHUNK_SIZE):
+    n = len(row_indices)
+    d = matrix_u16.shape[1]
+    out = np.empty(n, dtype=np.float64)
+    buf = np.empty((min(chunk_size, n), d), dtype=np.float32)
+    for s in range(0, n, chunk_size):
+        e = min(s + chunk_size, n)
+        m = e - s
+        _decode_bf16_inplace(matrix_u16[row_indices[s:e]], buf[:m])
+        out[s:e] = expit(buf[:m].dot(w).astype(np.float64) + b)
+    return out
+
+
 @st.cache_data
-def get_split_embeddings():
-    combined_df = pd.concat(
-        [
-            get_file_with_cache("Llama_1024PCA.gene_symbols.partA.csv.gz"),
-            get_file_with_cache("Llama_1024PCA.gene_symbols.partB.csv.gz"),
-        ],
-        ignore_index=True,
+def compute_aa_enrichment(target_genes_key, background_genes_key):
+    proportions_df = get_file_with_cache(PROPORTIONS_FILE)
+    bg_set = set(background_genes_key)
+    tgt_set = set(target_genes_key)
+    sub = proportions_df[proportions_df["gene_symbol"].isin(bg_set)].copy()
+    sub["classification_target"] = sub["gene_symbol"].isin(tgt_set)
+
+    residues = sorted(
+        set(sub.columns.values).difference(("gene_symbol", "length", "classification_target"))
     )
-    return combined_df
-  
-#get download for predicting on everything
-def get_download_button(X, y, all_embeddings, name):
-    #create a genome-wide ranking by training on the target genes
-    model = LogisticRegression()
-    model.fit(X, y)
-    # Extract predictions from fitted model and add gene symbol
-    preds = model.predict(X)
-    probas = pd.DataFrame(model.predict_proba(X), columns=model.classes_)
-    probas['classification_target'] = all_embeddings['classification_target'].tolist()
-    probas['gene_symbol'] = all_embeddings['gene_symbol'].tolist()
-    probas = probas.sort_values(True, ascending=False)
-    probas = probas.drop([False], axis=1)
-    probas = probas.rename(columns = {True : "pvalue_for_target_set"})
-    cols = probas.columns.tolist()
-    cols = cols[-1:] + cols[:-1]
-    probas = probas[cols]
-    st.download_button(
-        "Download classification predictions for all proteins using " + name,
-        probas.to_csv(index=False).encode('utf-8'),
-        name + "_genome_wide_predictions.csv",
-        "text/csv",
-        key=name + '-download-csv'
+    y_aa = sub["classification_target"].to_numpy()
+    neg = sub[sub["classification_target"] == False]
+    pos = sub[sub["classification_target"] == True]
+
+    aa_auc = []
+    for residue_a in residues:
+        for residue_b in residues:
+            if residue_a <= residue_b:
+                auc = roc_auc_score(y_aa, sub[residue_a] + sub[residue_b])
+                pvalue = scistats.mannwhitneyu(
+                    (pos[residue_a] + pos[residue_b]).tolist(),
+                    (neg[residue_a] + neg[residue_b]).tolist(),
+                ).pvalue
+                aa_auc.append(
+                    {"residue A": residue_a, "residue B": residue_b, "auc": auc, "pvalue": pvalue}
+                )
+
+    aa_auc_square = (
+        pd.DataFrame(aa_auc)
+        .pivot(index=["residue B"], columns="residue A", values="auc")
+        .sort_index(level=[1, 0])
+        .fillna(0.5)
     )
 
-#copies are needed because it gets modified - helps with cacheing
-all_embeddings = get_split_embeddings().copy()
-embedding_UMAP = get_file_with_cache("Llama_1024PCA.gene_symbols.UMAP.csv").copy()
-proportions = get_file_with_cache("gene_symbol_summarized_proportions.csv").copy()
+    auc_for_length = roc_auc_score(y_aa, sub["length"])
+    p_for_length = scistats.mannwhitneyu(neg["length"].tolist(), pos["length"].tolist()).pvalue
+    aa_auc.append(
+        {
+            "residue A": "length",
+            "residue B": "",
+            "auc": auc_for_length,
+            "pvalue": p_for_length,
+            "pvalue_bonf": float("NaN"),
+        }
+    )
+    aa_auc_df = pd.DataFrame(aa_auc)
+    aa_auc_df.reset_index(inplace=True, drop=True)
+    aa_auc_df.index = [""] * len(aa_auc_df)
+    aa_auc_df["pvalue_bonf"] = multitest.multipletests(
+        aa_auc_df["pvalue"].tolist(), method="bonferroni"
+    )[1]
+    aa_auc_df = aa_auc_df.sort_values("auc", ascending=False)
+    return aa_auc_square, aa_auc_df
 
 
-st.sidebar.write("""### Probe tool for Llama gene embeddings by Leon French
+@st.cache_data
+def run_cv_classification(target_genes_key, background_genes_key, n_splits=4):
+    _, gene_to_row, matrix_u16 = load_cellgemma_bf16_embeddings()
+    proportions_df = get_file_with_cache(PROPORTIONS_FILE)
 
-This uses llama-embed-nemotron-8b embeddings generated by Hedley, Torr, and Märtens [(preprint](https://www.biorxiv.org/content/10.64898/2026.04.16.718976v1), [github)](https://github.com/jghedley/gene_embedding_leaderboard/). Embeddings were reduced with PCA to 1024 dimensions.
-""")
+    bg_sorted = list(background_genes_key)
+    tgt_set = set(target_genes_key)
+
+    emb_row_indices = np.array([gene_to_row[g] for g in bg_sorted], dtype=np.int64)
+    y_bool = np.array([g in tgt_set for g in bg_sorted], dtype=bool)
+    y_float = y_bool.astype(np.float64)
+
+    props_sub = (
+        proportions_df[proportions_df["gene_symbol"].isin(set(bg_sorted))]
+        .sort_values("gene_symbol")
+        .reset_index(drop=True)
+    )
+    x_props = props_sub.drop(["gene_symbol"], axis=1).to_numpy(dtype=np.float64)
+
+    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=1)
+    splits = list(skf.split(np.zeros(len(y_bool)), y_bool))
+
+    def _run_embedding_fold(split_pair):
+        train_idx, test_idx = split_pair
+        w, b = fit_l2_logreg_bf16(matrix_u16, emb_row_indices[train_idx], y_float[train_idx])
+        probs = predict_proba_bf16(matrix_u16, emb_row_indices[test_idx], w, b)
+        auc = float(roc_auc_score(y_bool[test_idx], probs))
+        auprc = float(average_precision_score(y_bool[test_idx], probs))
+        top_gene = str(bg_sorted[int(test_idx[int(np.argmax(probs))])])
+        return auc, auprc, top_gene
+
+    max_workers = min(CV_MAX_WORKERS, n_splits, os.cpu_count() or 1)
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        emb_fold_results = list(executor.map(_run_embedding_fold, splits))
+
+    auc_scores = [r[0] for r in emb_fold_results]
+    auprc_scores = [r[1] for r in emb_fold_results]
+    best_predicted_genes = [r[2] for r in emb_fold_results]
+
+    auc_scores_proportions = []
+    for train_idx, test_idx in splits:
+        model = LogisticRegression()
+        model.fit(x_props[train_idx], y_bool[train_idx])
+        probs_prop = model.predict_proba(x_props[test_idx])[:, 1]
+        auc_scores_proportions.append(float(roc_auc_score(y_bool[test_idx], probs_prop)))
+
+    gc.collect()
+    return auc_scores, auprc_scores, auc_scores_proportions, best_predicted_genes
+
+
+@st.cache_data
+def build_genome_wide_predictions_csv(target_genes_key, background_genes_key, mode):
+    bg_sorted = list(background_genes_key)
+    tgt_set = set(target_genes_key)
+    y_bool = np.array([g in tgt_set for g in bg_sorted], dtype=bool)
+
+    if mode == "embeddings":
+        _, gene_to_row, matrix_u16 = load_cellgemma_bf16_embeddings()
+        emb_row_indices = np.array([gene_to_row[g] for g in bg_sorted], dtype=np.int64)
+        w, b = fit_l2_logreg_bf16(matrix_u16, emb_row_indices, y_bool.astype(np.float64))
+        probs_true = predict_proba_bf16(matrix_u16, emb_row_indices, w, b)
+    else:
+        proportions_df = get_file_with_cache(PROPORTIONS_FILE)
+        props_sub = (
+            proportions_df[proportions_df["gene_symbol"].isin(set(bg_sorted))]
+            .sort_values("gene_symbol")
+            .reset_index(drop=True)
+        )
+        x_props = props_sub.drop(["gene_symbol"], axis=1).to_numpy(dtype=np.float64)
+        model = LogisticRegression()
+        model.fit(x_props, y_bool)
+        probs_true = model.predict_proba(x_props)[:, 1]
+
+    probas = pd.DataFrame(
+        {
+            "gene_symbol": bg_sorted,
+            "pvalue_for_target_set": probs_true,
+            "classification_target": y_bool,
+        }
+    ).sort_values("pvalue_for_target_set", ascending=False)
+    return probas.to_csv(index=False).encode("utf-8")
+
+
+# Load cached shared resources
+all_gene_symbols, _, _ = load_cellgemma_bf16_embeddings()
+embedding_UMAP = get_file_with_cache(CELLGEMMA_UMAP_FILE)
+proportions = get_file_with_cache(PROPORTIONS_FILE)
+
+
+st.sidebar.write(
+    """### Probe tool for CellGemma-E4B gene embeddings by Leon French
+
+This uses the 2,560-dimensional gene token embeddings extracted from [google/cellgemma-e4b](https://huggingface.co/google/cellgemma-e4b) (Google DeepMind, Gemma 4 E4B architecture), covering the 19,721 newly added human protein-coding gene tokens (excluding the 160 gene symbols reused from the base Gemma 4 vocabulary).
+"""
+)
 
 
 ######################
@@ -119,253 +363,188 @@ This uses llama-embed-nemotron-8b embeddings generated by Hedley, Torr, and Mär
 
 sequence_input = "CDCP1\nCHRDL1\nGDF15\nGM2A\nIGFBP7\nMARCKSL1\nNPPB\nPLA2G2A\nRNASE6\nSIGLEC7\nSVEP1\nTIMP4\nTNFRSF11B\nTREM2\nWFDC2"
 
-target_genes = st.sidebar.text_area("Target genes input (gene symbol per line)", sequence_input, height=100)
+target_genes_text = st.sidebar.text_area(
+    "Target genes input (gene symbol per line)", sequence_input, height=100
+)
 
-#background_genes = st.sidebar.text_area("Background genes - leave blank for all protein coding genes", "SMAD1\nFKBP5\nMT-CO3\nARHGEF3\nNEAT1\nMT-ND4\nMT-ND3\nTENM4\nHSPA1A\nHMGB1\nCADPS\nCLIC4\nMT-ATP6\nOSBPL1A\nNRXN3\nTPST1\nCD44\nATP9A\nHSPB1\nSLC7A11\nPTGES3", height=100)
-background_genes = st.sidebar.text_area("Background genes - leave blank for all protein coding genes", "", height=100)
+background_genes_text = st.sidebar.text_area(
+    "Background genes - leave blank for all protein coding genes", "", height=100
+)
 
 
-st.sidebar.write("""
+st.sidebar.write(
+    """
 #### Motivation
 
 Given a set of proteins, this tool seeks to answer these questions:
 
-* is there a enrichment of amino acids composition? 
+* is there an enrichment of amino acid composition?
 * can amino acid composition, plus sequence length discriminate the input proteins from the rest of the proteome?
-* can the gene embeddings, without finetuning discriminate the input genes from the rest of the proteome?
+* can the CellGemma-E4B gene embeddings, without finetuning, discriminate the input genes from the rest of the proteome?
 
-Source code is on [github](https://github.com/leonfrench/polyprotein_stats) 
+Source code is on [github](https://github.com/leonfrench/polyprotein_stats)
 
 The default gene list is from the [Lindbohm et al.](https://alz-journals.onlinelibrary.wiley.com/doi/10.1002/alz.12419) study of cognitive decline and risk of dementia.
-""")
+"""
+)
 
-target_genes = target_genes.splitlines()
+target_genes = {g.strip() for g in target_genes_text.splitlines() if g.strip()}
 
-background_matrices_genes = set(all_embeddings['gene_symbol']).intersection(proportions['gene_symbol'])
+background_matrices_genes = set(all_gene_symbols.tolist()).intersection(proportions["gene_symbol"])
 
-if (background_genes == ""):
-  background_genes = background_matrices_genes
+if background_genes_text.strip() == "":
+    background_genes = background_matrices_genes
 else:
-  background_genes = background_genes.splitlines()
+    background_genes = {g.strip() for g in background_genes_text.splitlines() if g.strip()}
+
+background_genes_found = background_genes.intersection(background_matrices_genes)
+target_genes_found = target_genes.intersection(background_genes_found)
+
+background_genes_key = tuple(sorted(background_genes_found))
+target_genes_key = tuple(sorted(target_genes_found))
 
 
-target_genes = set(target_genes)
-target_genes_found =  target_genes.intersection(background_matrices_genes)
-
-background_genes = set(background_genes)
-background_genes_found =  background_genes.intersection(background_matrices_genes)
-
-
-#could be a single dataframe
-all_embeddings['classification_target'] = all_embeddings['gene_symbol'].isin(target_genes_found)
-embedding_UMAP['classification_target'] = embedding_UMAP['gene_symbol'].isin(target_genes_found)
-proportions['classification_target'] = proportions['gene_symbol'].isin(target_genes_found)
-  
-all_embeddings = all_embeddings[all_embeddings['gene_symbol'].isin(background_genes_found)]
-embedding_UMAP = embedding_UMAP[embedding_UMAP['gene_symbol'].isin(background_genes_found)]
-proportions = proportions[proportions['gene_symbol'].isin(background_genes_found)]
-#print(all_embeddings.shape)
-#print(embedding_UMAP.shape)
-#print(proportions.shape)
-
-
-#ensure same order so the folds and targets line up
-all_embeddings = all_embeddings.sort_values('gene_symbol')
-proportions = proportions.sort_values('gene_symbol')
-
-
-st.write("""
+st.write(
+    """
 #### Amino acid composition enrichment tests
 
-The figure and table below show results from testing if the given proteins are enriched for the proportions of amino acid pairs relative to the background proteins. 
-This is not testing bigrams but instead the composition or proportions of specific residues. In the figure, color represents the area under the receiver operating curve, 
-using the combined proportions of the amino acid pairs. The below table provides p-values with and without Bonferroni multiple test correction. Length is additionally added to the table to check if the input proteins are longer than the background set. 
+The figure and table below show results from testing if the given proteins are enriched for the proportions of amino acid pairs relative to the background proteins.
+This is not testing bigrams but instead the composition or proportions of specific residues. In the figure, color represents the area under the receiver operating curve,
+using the combined proportions of the amino acid pairs. The below table provides p-values with and without Bonferroni multiple test correction. Length is additionally added to the table to check if the input proteins are longer than the background set.
 
-""")
+"""
+)
 
+if len(target_genes_found) > 0 and len(background_genes_found) > len(target_genes_found):
+    aa_AUC_df_square, aa_AUC_df = compute_aa_enrichment(target_genes_key, background_genes_key)
 
-#residue proportion testing
-residues = set(proportions.columns.values).difference(('gene_symbol','length', 'classification_target'))
+    sns.set_theme()
+    fig, ax = plt.subplots(figsize=(6.8, 5.4))
+    sns.heatmap(aa_AUC_df_square, center=0.5, cmap="vlag", ax=ax)
+    ax.tick_params(axis="both", labelsize=8)
 
+    st.pyplot(fig, clear_figure=True, width=520)
+    plt.close("all")
 
-aa_AUC = []
-neg = proportions[proportions['classification_target'] == 0]
-pos = proportions[proportions['classification_target'] == 1]
-for residueA in residues:
-  for residueB in residues:
-    if residueA <= residueB: #avoid computing full matrix - just the triangle
-      auc = roc_auc_score(proportions['classification_target'], proportions[residueA] + proportions[residueB])
-      pvalue = scistats.mannwhitneyu((pos[residueA] + pos[residueB]).tolist(), (neg[residueA] + neg[residueB]).tolist()).pvalue
-
-      aa_AUC.append({'residue A': residueA, 'residue B' : residueB, 'auc' : auc, 'pvalue' : pvalue})
-
-aa_AUC_df = pd.DataFrame(aa_AUC)
-
-
-aa_AUC_df_square = (aa_AUC_df.pivot(index=['residue B'],columns='residue A', values="auc")
-         .sort_index(level=[1,0]))
-    
-
-sns.set_theme()
-
-fig, ax = plt.subplots(figsize=(6.8, 5.4))
-aa_AUC_df_square = aa_AUC_df_square.fillna(0.5)
-sns.heatmap(aa_AUC_df_square, center = 0.5, cmap = 'vlag', ax = ax)
-ax.tick_params(axis = "both", labelsize = 8)
-
-st.pyplot(fig, clear_figure = True, width = 520)
-plt.close("all")
-
-#tag on length AUC value, could just be printed
-auc_for_length = roc_auc_score(proportions['classification_target'], proportions['length'])
-neg = proportions[proportions['classification_target'] == 0]
-pos = proportions[proportions['classification_target'] == 1]
-
-p_for_length = scistats.mannwhitneyu(neg['length'].tolist(), pos['length'].tolist()).pvalue
-aa_AUC.append({'residue A': 'length', 'residue B' : '', 'auc' : auc_for_length, 'pvalue' : p_for_length, 'pvalue_bonf': float("NaN")})
-aa_AUC_df = pd.DataFrame(aa_AUC)
-aa_AUC_df.reset_index(inplace=True, drop=True)
-aa_AUC_df.index = [""] * len(aa_AUC_df)
+    st.write(
+        aa_AUC_df.style.format({"auc": "{:.2f}", "pvalue": "{:.2g}", "pvalue_bonf": "{:.2g}"})
+    )
+else:
+    st.warning("Provide at least one valid target gene and one background gene to run enrichment tests.")
 
 
-aa_AUC_df['pvalue_bonf'] = multitest.multipletests(aa_AUC_df['pvalue'].tolist(), method="bonferroni")[1]
-
-aa_AUC_df = aa_AUC_df.sort_values('auc', ascending=False)
-
-st.write(aa_AUC_df.style.format({'auc' : "{:.2f}", "pvalue": "{:.2g}", "pvalue_bonf": "{:.2g}"}))
-
-###classification 
-#should be equal to proportions target - needs checking
-best_predicted_genes = []
-
+### Classification
+best_predicted_genes = set()
 n_splits = 4
 
-if len(target_genes) >= n_splits*2:
-    y = all_embeddings['classification_target']
-    
-    X = all_embeddings.drop(['classification_target', 'gene_symbol'], axis = 1)
-    X_proportions = proportions.drop(['classification_target', 'gene_symbol'], axis = 1)
-    
+if (
+    len(target_genes_found) >= n_splits * 2
+    and (len(background_genes_found) - len(target_genes_found)) >= n_splits
+):
+    with st.spinner("Running 4-fold cross-validation on 2,560-d CellGemma-E4B embeddings..."):
+        auc_scores, auprc_scores, auc_scores_proportions, fold_top_genes = run_cv_classification(
+            target_genes_key, background_genes_key, n_splits=n_splits
+        )
 
-    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=1)
-    
-    auc_scores = []
-    auprc_scores = []
-    auc_scores_proportions = []
-    
-    with st.spinner('Please wait...'):
-      for i, (train_idx, test_idx) in enumerate(skf.split(X, y)):
-        
-          X_train = X.iloc[train_idx, :]
-          y_train = y.iloc[train_idx]
-          X_test = X.iloc[test_idx, :]
-          y_test = y.iloc[test_idx]
-          
-          #st.write("fold:" + str(i))
-          
-          X_proportions_train = X_proportions.iloc[train_idx, :]
-          X_proportions_test = X_proportions.iloc[test_idx, :]
-          y_train = y.iloc[train_idx]
-          y_test = y.iloc[test_idx]
-      
-          #st.write("fold after mem:" + str(i))
-          
-          model = LogisticRegression()
-          #st.write("fold after init:" + str(i))
-  
-          gc.collect() 
-  
-          model.fit(X_train, y_train)
-  
-          #st.write("fold after fit:" + str(i))
-  
-          # Extract predictions from fitted model
-          # probs for classes ordered in same manner as model.classes_
-          probas = pd.DataFrame(model.predict_proba(X_test), columns=model.classes_)
-  
-          # Get metrics for each model
-          auc = roc_auc_score(y_test, probas[True])
-          auc_scores.append(auc)
-          #track the gene with the max prediction for the true class
-          best_predicted_genes.append(all_embeddings.iloc[test_idx[probas.idxmax()[True]],:]['gene_symbol'])
-  
-          #run the model again with proportions instead of embeddings
-          model.fit(X_proportions_train, y_train)
-          probas = pd.DataFrame(model.predict_proba(X_proportions_test), columns=model.classes_)
-          auc = roc_auc_score(y_test, probas[True])
-          auc_scores_proportions.append(auc)
+    best_predicted_genes_all = set(fold_top_genes)
+    top_predicted_hits = best_predicted_genes_all.intersection(target_genes_found)
+    best_predicted_genes = best_predicted_genes_all.difference(target_genes_found)
 
-          #area under precision recall curve
-          auprc = average_precision_score(y_test, probas[True])
-          auprc_scores.append(auprc)
-        
-        
-    best_predicted_genes = set(best_predicted_genes)
-    top_predicted_hits = best_predicted_genes.intersection(target_genes)
-    best_predicted_genes = best_predicted_genes.difference(target_genes)
-    
     measures = {
-                'number_of_input_genes': len(target_genes),
-                'number_of_used_genes': len(target_genes_found),
-                'number_of_input_background_genes': len(background_genes),
-                'number_of_used_background_genes': len(background_genes_found),
-                'area_under_precision_recall_curve_embeddings': np.mean(auprc_scores), 
-                'AUC': np.mean(auc_scores),
-                'AUC standard dev': np.std(auc_scores),
-                'gain over proportions' : np.mean(auc_scores)-np.mean(auc_scores_proportions),
-                'AUC_p_value versus 0.5' : scistats.ttest_1samp(auc_scores, 0.5).pvalue, #two sided p-value testing the AUC values against 0.5 expecation
-                'AUC proportions': np.mean(auc_scores_proportions),
-                'AUC proportions p_value versus 0.5' : scistats.ttest_1samp(auc_scores_proportions, 0.5).pvalue, #two sided p-value testing the AUC values against 0.5 expecation
-                'AUC proportions vrs embeddings pvalue' : scistats.ttest_rel(auc_scores, auc_scores_proportions).pvalue,
-                'top_false_positives_in_folds' : best_predicted_genes,
-                'top_true_positives_in_folds' : top_predicted_hits}
+        "number_of_input_genes": len(target_genes),
+        "number_of_used_genes": len(target_genes_found),
+        "number_of_input_background_genes": len(background_genes),
+        "number_of_used_background_genes": len(background_genes_found),
+        "area_under_precision_recall_curve_embeddings": float(np.mean(auprc_scores)),
+        "AUC": float(np.mean(auc_scores)),
+        "AUC standard dev": float(np.std(auc_scores)),
+        "gain over proportions": float(np.mean(auc_scores) - np.mean(auc_scores_proportions)),
+        "AUC_p_value versus 0.5": float(scistats.ttest_1samp(auc_scores, 0.5).pvalue),
+        "AUC proportions": float(np.mean(auc_scores_proportions)),
+        "AUC proportions p_value versus 0.5": float(
+            scistats.ttest_1samp(auc_scores_proportions, 0.5).pvalue
+        ),
+        "AUC proportions vrs embeddings pvalue": float(
+            scistats.ttest_rel(auc_scores, auc_scores_proportions).pvalue
+        ),
+        "top_false_positives_in_folds": best_predicted_genes,
+        "top_true_positives_in_folds": top_predicted_hits,
+    }
 
-    st.write("""#### Classification results
+    st.write(
+        """#### Classification results
 
-To test if the input proteins can be discriminated from the background proteins based on their residue proportions (plus length) and 
-learned embeddings. This data derived from only sequences was used to train and test a logistic regression model (4 fold cross-validation, 
-L2 loss, sklearn default parameters) that attempts to classify proteins as belonging to the input set. Given that the input genes are probably fewer than the background genes, we again report the AUC statistic.
+To test if the input proteins can be discriminated from the background proteins based on their residue proportions (plus length) and
+learned CellGemma-E4B embeddings, we train and evaluate an L2-regularized logistic regression model (4-fold stratified cross-validation,
+C=1.0, chunked BF16 L-BFGS-B optimization). Given that the input genes are typically much fewer than the background genes, we report the AUC statistic.
 
-""")
-    #st.write('There are  ' + str(X['A']) + ' adenine (A)')
+"""
+    )
 
-    st.markdown(f"Using proportions and length alone, the average AUC is **{measures['AUC proportions']:.2f}**.")
+    st.markdown(
+        f"Using proportions and length alone, the average AUC is **{measures['AUC proportions']:.2f}**."
+    )
+    st.markdown(
+        f"Using the learned embeddings (see sidepanel for details), the average AUC is **{measures['AUC']:.2f}**."
+    )
+    st.markdown(
+        f"Testing if the embedding based AUC values for the {n_splits} folds deviate from the expected 0.5 reveals a p-value of **{measures['AUC_p_value versus 0.5']:.2g}**."
+    )
+    st.markdown(
+        f"The difference between the AUC values from the complex embeddings and simple proportions is {measures['gain over proportions']:.2g} (p-value = **{measures['AUC proportions vrs embeddings pvalue']:.2g}**, paired t-test)."
+    )
 
-    st.markdown(f"Using the learned embeddings (see sidepanel for details), the average AUC is **{measures['AUC']:.2f}**.")
-    
-    st.markdown(f"Testing if the embedding based AUC values for the {n_splits} folds deviate from the expected 0.5 reveals a p-value of **{measures['AUC_p_value versus 0.5']:.2g}**.")    
-
-    st.markdown(f"The difference between the AUC values from the complex embeddings and simple proportions is {measures['gain over proportions']:.2g} (p-value = **{measures['AUC proportions vrs embeddings pvalue']:.2g}**, paired t-test).")    
-    
     st.write("More statistics from the classification tests are in the below dictionary:")
     st.write(measures)
-    
-    get_download_button(X, y, all_embeddings, "embeddings")
-    #input, X, y, n_jobs, all_embeddings, name
-    get_download_button(X_proportions, y, all_embeddings, "proportions")
 
-    
+    # Deferred data generation: full-dataset models are fit on demand when clicked
+    st.download_button(
+        "Download classification predictions for all proteins using embeddings",
+        data=lambda: build_genome_wide_predictions_csv(
+            target_genes_key, background_genes_key, "embeddings"
+        ),
+        file_name="embeddings_genome_wide_predictions.csv",
+        mime="text/csv",
+        key="embeddings-download-csv",
+        on_click="ignore",
+    )
+    st.download_button(
+        "Download classification predictions for all proteins using proportions",
+        data=lambda: build_genome_wide_predictions_csv(
+            target_genes_key, background_genes_key, "proportions"
+        ),
+        file_name="proportions_genome_wide_predictions.csv",
+        mime="text/csv",
+        key="proportions-download-csv",
+        on_click="ignore",
+    )
+
 else:
-	st.write("#### Classification results")
-	st.write("Too few genes to run classification task - skipping")
+    st.write("#### Classification results")
+    st.write("Too few genes to run classification task - skipping")
 
 
+st.write(
+    """#### Embedding visualization
 
+The below plot shows the 2D cosine UMAP visualization of the CellGemma-E4B embeddings of the input (red) and background proteins (grey). The blue dots mark top predicted
+proteins for each fold of the classification model (also top_false_positives_in_folds in the above dictionary). These predicted genes may help understand what the classifier is learning from the input proteins.
+Hover labels are color-coded to match each point type for a more compact view in dense regions. You can zoom and pan using the sidebar buttons.
 
-st.write("""#### Embedding visualization
-
-The below plot shows the UMAP visualization of the embeddings of the input (red) and background proteins (grey). The blue dots mark top predicted 
-proteins for each fold of the classification model (also top_predicted_hits_in_folds in the above dictionary). These predicted genes may help understand what the classifier is learning from the input proteins. 
-Hover labels are color-coded to match each point type for a more compact view in dense regions. You can zoom and pan using the sidebar buttons. 
-
-""")
+"""
+)
 
 ## Bokeh Plot for UMAP
 
-x='UMAP 0'
-y='UMAP 1'
+x_col = "UMAP 0"
+y_col = "UMAP 1"
 if has_bokeh and has_streamlit_bokeh:
-    embedding_umap_plot = embedding_UMAP.copy()
+    embedding_umap_plot = embedding_UMAP[
+        embedding_UMAP["gene_symbol"].isin(background_genes_found)
+    ].copy()
+    embedding_umap_plot["classification_target"] = embedding_umap_plot["gene_symbol"].isin(
+        target_genes_found
+    )
     embedding_umap_plot["plot_group"] = "background"
     embedding_umap_plot["plot_color"] = "#c0c0c0"
     embedding_umap_plot["plot_size"] = 6
@@ -374,13 +553,17 @@ if has_bokeh and has_streamlit_bokeh:
     predicted_mask = embedding_umap_plot["gene_symbol"].isin(best_predicted_genes)
     target_mask = embedding_umap_plot["classification_target"]
 
-    embedding_umap_plot.loc[predicted_mask, ["plot_group", "plot_color", "plot_size", "plot_order"]] = [
+    embedding_umap_plot.loc[
+        predicted_mask, ["plot_group", "plot_color", "plot_size", "plot_order"]
+    ] = [
         "predicted",
         "#1f77b4",
         7,
         1,
     ]
-    embedding_umap_plot.loc[target_mask, ["plot_group", "plot_color", "plot_size", "plot_order"]] = [
+    embedding_umap_plot.loc[
+        target_mask, ["plot_group", "plot_color", "plot_size", "plot_order"]
+    ] = [
         "target",
         "#d62728",
         7,
@@ -399,8 +582,8 @@ if has_bokeh and has_streamlit_bokeh:
     p = figure(
         width=720,
         height=480,
-        x_axis_label=x,
-        y_axis_label=y,
+        x_axis_label=x_col,
+        y_axis_label=y_col,
         active_scroll="wheel_zoom",
     )
 
@@ -418,8 +601,8 @@ if has_bokeh and has_streamlit_bokeh:
 
     p.scatter(
         source=embedding_umap_plot,
-        x=x,
-        y=y,
+        x=x_col,
+        y=y_col,
         marker="circle",
         size="plot_size",
         fill_color="plot_color",
@@ -473,9 +656,7 @@ else:
     if not has_bokeh:
         missing_components.append(f"Bokeh ({bokeh_import_error})")
     if not has_streamlit_bokeh:
-        missing_components.append(
-            f"streamlit-bokeh ({streamlit_bokeh_import_error})"
-        )
+        missing_components.append(f"streamlit-bokeh ({streamlit_bokeh_import_error})")
     st.warning(
         "Embedding visualization skipped because the required Bokeh rendering "
         "components could not be imported in this environment: "
