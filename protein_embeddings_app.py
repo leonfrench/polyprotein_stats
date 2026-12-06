@@ -546,27 +546,54 @@ if has_bokeh and has_streamlit_bokeh:
         target_genes_found
     )
     embedding_umap_plot["plot_group"] = "background"
-    embedding_umap_plot["plot_color"] = "#c0c0c0"
-    embedding_umap_plot["plot_size"] = 6
+    embedding_umap_plot["plot_color"] = "#6e7781"
+    embedding_umap_plot["plot_line_color"] = "#6e7781"
+    embedding_umap_plot["plot_size"] = 4
+    embedding_umap_plot["plot_fill_alpha"] = 0.20
+    embedding_umap_plot["plot_line_alpha"] = 0.0
     embedding_umap_plot["plot_order"] = 0
 
     predicted_mask = embedding_umap_plot["gene_symbol"].isin(best_predicted_genes)
     target_mask = embedding_umap_plot["classification_target"]
 
     embedding_umap_plot.loc[
-        predicted_mask, ["plot_group", "plot_color", "plot_size", "plot_order"]
+        predicted_mask,
+        [
+            "plot_group",
+            "plot_color",
+            "plot_line_color",
+            "plot_size",
+            "plot_fill_alpha",
+            "plot_line_alpha",
+            "plot_order",
+        ],
     ] = [
         "predicted",
         "#1f77b4",
-        7,
+        "#ffffff",
+        8,
+        0.95,
+        0.85,
         1,
     ]
     embedding_umap_plot.loc[
-        target_mask, ["plot_group", "plot_color", "plot_size", "plot_order"]
+        target_mask,
+        [
+            "plot_group",
+            "plot_color",
+            "plot_line_color",
+            "plot_size",
+            "plot_fill_alpha",
+            "plot_line_alpha",
+            "plot_order",
+        ],
     ] = [
         "target",
         "#d62728",
-        7,
+        "#ffffff",
+        8,
+        0.95,
+        0.85,
         2,
     ]
     embedding_umap_plot = embedding_umap_plot.sort_values("plot_order", kind="stable")
@@ -606,7 +633,10 @@ if has_bokeh and has_streamlit_bokeh:
         marker="circle",
         size="plot_size",
         fill_color="plot_color",
-        line_color="plot_color",
+        fill_alpha="plot_fill_alpha",
+        line_color="plot_line_color",
+        line_alpha="plot_line_alpha",
+        line_width=0.7,
     )
     hover.renderers = [p.renderers[-1]]
     hover.callback = CustomJS(
