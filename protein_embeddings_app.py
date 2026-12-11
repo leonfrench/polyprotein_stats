@@ -470,6 +470,21 @@ def load_perturbation_dataset(filename):
     }
 
 
+def _format_pval(val):
+    """Format p-values/FDR as plain decimals down to 1e-5, scientific notation below."""
+    if pd.isna(val):
+        return ""
+    val = float(val)
+    if val <= 0.0:
+        return "0"
+    if val >= 1.0:
+        return "1"
+    if val >= 1e-5:
+        decimals = max(2, -int(np.floor(np.log10(val))) + 2)
+        return f"{val:.{decimals}f}".rstrip("0").rstrip(".")
+    return f"{val:.2e}"
+
+
 def _vectorized_odds_ratio(k, m_target, n_list, n_total):
     a = k.astype(np.float64)
     b = (m_target - k).astype(np.float64)
@@ -1155,7 +1170,9 @@ if len(target_genes_found) > 0 and len(background_genes_found) > len(target_gene
     plt.close("all")
 
     st.write(
-        aa_AUC_df.style.format({"auc": "{:.2f}", "pvalue": "{:.2g}", "pvalue_bonf": "{:.2g}"})
+        aa_AUC_df.style.format(
+            {"auc": "{:.2f}", "pvalue": _format_pval, "pvalue_bonf": _format_pval}
+        )
     )
 else:
     st.warning("Provide at least one valid target gene and one background gene to run enrichment tests.")
@@ -1216,10 +1233,10 @@ C=1.0, float32 L-BFGS-B optimization). Given that the input genes are typically 
         f"Using the learned embeddings (see sidepanel for details), the average AUC is **{measures['AUC']:.2f}**."
     )
     st.markdown(
-        f"Testing if the embedding based AUC values for the {n_splits} folds deviate from the expected 0.5 reveals a p-value of **{measures['AUC_p_value versus 0.5']:.2g}**."
+        f"Testing if the embedding based AUC values for the {n_splits} folds deviate from the expected 0.5 reveals a p-value of **{_format_pval(measures['AUC_p_value versus 0.5'])}**."
     )
     st.markdown(
-        f"The difference between the AUC values from the complex embeddings and simple proportions is {measures['gain over proportions']:.2g} (p-value = **{measures['AUC proportions vrs embeddings pvalue']:.2g}**, paired t-test)."
+        f"The difference between the AUC values from the complex embeddings and simple proportions is {measures['gain over proportions']:.2g} (p-value = **{_format_pval(measures['AUC proportions vrs embeddings pvalue'])}**, paired t-test)."
     )
     st.caption(
         f"4-fold CV runtime: {cv_timing['total_s']:.2f}s "
@@ -1502,11 +1519,14 @@ def _render_perturbation_tab(filename, tab_key, label_plural, download_name, is_
     )
 
     display_df = build_perturbation_display_df(filename, res, mode=mode, top_n=50)
-    col_cfg = {
-        "odds_ratio": st.column_config.NumberColumn("odds_ratio", format="%.2f"),
-        "pvalue": st.column_config.NumberColumn("pvalue", format="%.2e"),
-        "fdr_bh": st.column_config.NumberColumn("fdr_bh", format="%.2e"),
-    }
+    styled_df = display_df.style.format(
+        {
+            "odds_ratio": "{:.2f}",
+            "pvalue": _format_pval,
+            "fdr_bh": _format_pval,
+        }
+    )
+    col_cfg = {}
     if is_drug:
         col_cfg["chembl_id"] = st.column_config.LinkColumn(
             "chembl_id",
@@ -1514,10 +1534,10 @@ def _render_perturbation_tab(filename, tab_key, label_plural, download_name, is_
         )
 
     st.dataframe(
-        display_df,
+        styled_df,
         hide_index=True,
         width="stretch",
-        column_config=col_cfg,
+        column_config=col_cfg or None,
     )
 
     st.download_button(
@@ -1601,16 +1621,22 @@ def _render_downstream_ko_tab(filename, tab_key, download_name):
     display_df = build_downstream_ko_display_df(
         filename, res, mode=mode, min_ko_hits=min_hits, top_n=50
     )
+    styled_df = display_df.style.format(
+        {
+            "input_ko_pct": "{:.1f}%",
+            "bg_ko_pct": "{:.1f}%",
+            "odds_ratio": "{:.2f}",
+            "pvalue": _format_pval,
+            "fdr_bh": _format_pval,
+        }
+    )
     col_cfg = {
-        "input_ko_pct": st.column_config.NumberColumn("input_ko_%", format="%.1f%%"),
-        "bg_ko_pct": st.column_config.NumberColumn("bg_ko_%", format="%.1f%%"),
-        "odds_ratio": st.column_config.NumberColumn("odds_ratio", format="%.2f"),
-        "pvalue": st.column_config.NumberColumn("pvalue", format="%.2e"),
-        "fdr_bh": st.column_config.NumberColumn("fdr_bh", format="%.2e"),
+        "input_ko_pct": st.column_config.Column("input_ko_%"),
+        "bg_ko_pct": st.column_config.Column("bg_ko_%"),
     }
 
     st.dataframe(
-        display_df,
+        styled_df,
         hide_index=True,
         width="stretch",
         column_config=col_cfg,
