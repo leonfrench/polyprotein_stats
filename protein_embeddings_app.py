@@ -416,21 +416,54 @@ def load_perturbation_dataset(filename):
     n_genes = len(genes_bg)
     up_safe = np.where(up_idx == pad_id, n_genes, up_idx).astype(np.uint16)
     down_safe = np.where(down_idx == pad_id, n_genes, down_idx).astype(np.uint16)
-    up_n_full = (up_idx != pad_id).sum(axis=1).astype(np.int32)
-    down_n_full = (down_idx != pad_id).sum(axis=1).astype(np.int32)
-    for arr in (up_idx, down_idx, up_safe, down_safe, up_n_full, down_n_full):
+
+    # Deduplicated union of up and down per perturbation (sentinel = n_genes)
+    dup_mask = (down_idx[:, :, None] == up_idx[:, None, :]).any(axis=2) & (down_idx != pad_id)
+    down_dedup_safe = np.where(dup_mask, n_genes, down_safe).astype(np.uint16)
+    either_safe = np.ascontiguousarray(np.concatenate([up_safe, down_dedup_safe], axis=1))
+
+    up_n_full = (up_safe < n_genes).sum(axis=1).astype(np.int32)
+    down_n_full = (down_safe < n_genes).sum(axis=1).astype(np.int32)
+    either_n_full = (either_safe < n_genes).sum(axis=1).astype(np.int32)
+
+    # Precomputed per-gene frequencies across all perturbations (for downstream KO testing)
+    gene_freq_up = np.bincount(up_safe[up_safe < n_genes], minlength=n_genes).astype(np.int32)
+    gene_freq_dn = np.bincount(down_safe[down_safe < n_genes], minlength=n_genes).astype(np.int32)
+    gene_freq_either = np.bincount(
+        either_safe[either_safe < n_genes], minlength=n_genes
+    ).astype(np.int32)
+
+    for arr in (
+        up_idx,
+        down_idx,
+        up_safe,
+        down_safe,
+        either_safe,
+        up_n_full,
+        down_n_full,
+        either_n_full,
+        gene_freq_up,
+        gene_freq_dn,
+        gene_freq_either,
+    ):
         arr.setflags(write=False)
 
     return {
         "perturbations": perturbations,
+        "pert_to_idx": {p.upper(): i for i, p in enumerate(perturbations)},
         "genes_bg": genes_bg,
         "gene_to_idx": {g: i for i, g in enumerate(genes_bg)},
         "up_idx": up_idx,
         "down_idx": down_idx,
         "up_safe": up_safe,
         "down_safe": down_safe,
+        "either_safe": either_safe,
         "up_n_full": up_n_full,
         "down_n_full": down_n_full,
+        "either_n_full": either_n_full,
+        "gene_freq_up": gene_freq_up,
+        "gene_freq_dn": gene_freq_dn,
+        "gene_freq_either": gene_freq_either,
         "pad_id": pad_id,
         "chembl_ids": chembl_ids,
         "smiles": smiles,
@@ -459,9 +492,26 @@ def _format_matched_genes(idx_rows, row_indices, in_tgt, genes_bg, pad_id):
     return out
 
 
+def _format_either_matched_genes(up_rows, dn_rows, row_indices, in_tgt, genes_bg, pad_id):
+    out = []
+    for r in row_indices:
+        up_hits = [str(genes_bg[j]) for j in up_rows[r] if j != pad_id and in_tgt[j]]
+        dn_hits = [str(genes_bg[j]) for j in dn_rows[r] if j != pad_id and in_tgt[j]]
+        up_set = set(up_hits)
+        dn_set = set(dn_hits)
+        parts = []
+        for g in up_hits:
+            parts.append(f"+/-{g}" if g in dn_set else f"+{g}")
+        for g in dn_hits:
+            if g not in up_set:
+                parts.append(f"-{g}")
+        out.append(", ".join(parts))
+    return out
+
+
 @st.cache_data
 def run_perturbation_fisher_screen(filename, target_genes_upper_key, custom_bg_upper_key):
-    """Vectorized one-sided Fisher's exact (hypergeometric) test over up and down DEG lists."""
+    """Vectorized one-sided Fisher's exact test over up (100), down (100), and either (200) lists."""
     t0 = time.perf_counter()
     ds = load_perturbation_dataset(filename)
     if ds is None:
@@ -472,13 +522,14 @@ def run_perturbation_fisher_screen(filename, target_genes_upper_key, custom_bg_u
     n_genes_total = len(genes_bg)
     up_safe = ds["up_safe"]
     down_safe = ds["down_safe"]
+    either_safe = ds["either_safe"]
     n_perts = len(ds["perturbations"])
 
     if custom_bg_upper_key is None:
         n_bg = n_genes_total
-        valid_bg_ids = None
         n_up = ds["up_n_full"]
         n_dn = ds["down_n_full"]
+        n_ei = ds["either_n_full"]
         tgt_ids = np.array(
             [gene_to_idx[g] for g in target_genes_upper_key if g in gene_to_idx],
             dtype=np.int32,
@@ -495,6 +546,7 @@ def run_perturbation_fisher_screen(filename, target_genes_upper_key, custom_bg_u
         in_bg[bg_ids] = True
         n_up = in_bg[up_safe].sum(axis=1, dtype=np.int32)
         n_dn = in_bg[down_safe].sum(axis=1, dtype=np.int32)
+        n_ei = in_bg[either_safe].sum(axis=1, dtype=np.int32)
         valid_bg_ids = set(bg_ids.tolist())
         tgt_ids = np.array(
             [
@@ -514,23 +566,30 @@ def run_perturbation_fisher_screen(filename, target_genes_upper_key, custom_bg_u
 
     k_up = in_tgt[up_safe].sum(axis=1, dtype=np.int32)
     k_dn = in_tgt[down_safe].sum(axis=1, dtype=np.int32)
+    k_ei = in_tgt[either_safe].sum(axis=1, dtype=np.int32)
 
     p_up = np.ones(n_perts, dtype=np.float64)
     p_dn = np.ones(n_perts, dtype=np.float64)
+    p_ei = np.ones(n_perts, dtype=np.float64)
     m_up = (k_up > 0) & (n_up > 0)
     m_dn = (k_dn > 0) & (n_dn > 0)
+    m_ei = (k_ei > 0) & (n_ei > 0)
     if np.any(m_up):
         p_up[m_up] = hypergeom.sf(k_up[m_up] - 1, n_bg, m_target, n_up[m_up])
     if np.any(m_dn):
         p_dn[m_dn] = hypergeom.sf(k_dn[m_dn] - 1, n_bg, m_target, n_dn[m_dn])
+    if np.any(m_ei):
+        p_ei[m_ei] = hypergeom.sf(k_ei[m_ei] - 1, n_bg, m_target, n_ei[m_ei])
 
-    # Benjamini-Hochberg FDR across all 2 * P directional Fisher tests
-    fdr_all = multitest.multipletests(np.concatenate([p_up, p_dn]), method="fdr_bh")[1]
-    fdr_up = fdr_all[:n_perts]
-    fdr_dn = fdr_all[n_perts:]
+    # BH FDR across 2*P signed tests (up + down) and separately across P unsigned (either) tests
+    fdr_signed = multitest.multipletests(np.concatenate([p_up, p_dn]), method="fdr_bh")[1]
+    fdr_up = fdr_signed[:n_perts]
+    fdr_dn = fdr_signed[n_perts:]
+    fdr_ei = multitest.multipletests(p_ei, method="fdr_bh")[1]
 
     or_up = _vectorized_odds_ratio(k_up, m_target, n_up, n_bg)
     or_dn = _vectorized_odds_ratio(k_dn, m_target, n_dn, n_bg)
+    or_ei = _vectorized_odds_ratio(k_ei, m_target, n_ei, n_bg)
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     print(
@@ -547,14 +606,19 @@ def run_perturbation_fisher_screen(filename, target_genes_upper_key, custom_bg_u
         "in_tgt": in_tgt,
         "k_up": k_up,
         "k_dn": k_dn,
+        "k_ei": k_ei,
         "n_up": n_up,
         "n_dn": n_dn,
+        "n_ei": n_ei,
         "p_up": p_up,
         "p_dn": p_dn,
+        "p_ei": p_ei,
         "fdr_up": fdr_up,
         "fdr_dn": fdr_dn,
+        "fdr_ei": fdr_ei,
         "or_up": or_up,
         "or_dn": or_dn,
+        "or_ei": or_ei,
     }
 
 
@@ -564,17 +628,20 @@ def build_perturbation_display_df(filename, res, mode="all", top_n=50):
     genes_bg = ds["genes_bg"]
     pad_id = ds["pad_id"]
     in_tgt = res["in_tgt"]
-    k_up, k_dn = res["k_up"], res["k_dn"]
-    n_up, n_dn = res["n_up"], res["n_dn"]
-    p_up, p_dn = res["p_up"], res["p_dn"]
-    fdr_up, fdr_dn = res["fdr_up"], res["fdr_dn"]
-    or_up, or_dn = res["or_up"], res["or_dn"]
+    k_up, k_dn, k_ei = res["k_up"], res["k_dn"], res["k_ei"]
+    n_up, n_dn, n_ei = res["n_up"], res["n_dn"], res["n_ei"]
+    p_up, p_dn, p_ei = res["p_up"], res["p_dn"], res["p_ei"]
+    fdr_up, fdr_dn, fdr_ei = res["fdr_up"], res["fdr_dn"], res["fdr_ei"]
+    or_up, or_dn, or_ei = res["or_up"], res["or_dn"], res["or_ei"]
 
     if mode == "up":
         order = np.lexsort((-or_up, -k_up, p_up))[:top_n]
         is_up = np.ones(len(order), dtype=bool)
     elif mode == "down":
         order = np.lexsort((-or_dn, -k_dn, p_dn))[:top_n]
+        is_up = np.zeros(len(order), dtype=bool)
+    elif mode == "either":
+        order = np.lexsort((-or_ei, -k_ei, p_ei))[:top_n]
         is_up = np.zeros(len(order), dtype=bool)
     else:
         best_p = np.minimum(p_up, p_dn)
@@ -592,30 +659,42 @@ def build_perturbation_display_df(filename, res, mode="all", top_n=50):
     other_overlaps = []
     matched_lists = []
 
-    for pos_i, idx in enumerate(order):
-        if mode == "up" or (mode == "all" and is_up[pos_i]):
-            d_label = "up (+)" if k_up[idx] > 0 else "none"
-            overlaps.append(int(k_up[idx]))
-            list_sizes.append(int(n_up[idx]))
-            odds_ratios.append(float(or_up[idx]))
-            pvals.append(float(p_up[idx]))
-            fdrs.append(float(fdr_up[idx]))
-            other_overlaps.append(int(k_dn[idx]))
-            hits = [str(genes_bg[j]) for j in ds["up_idx"][idx] if j != pad_id and in_tgt[j]]
-        else:
-            if mode == "all" and k_up[idx] > 0 and p_up[idx] == p_dn[idx]:
-                d_label = "both (tie)"
+    if mode == "either":
+        matched_lists = _format_either_matched_genes(
+            ds["up_idx"], ds["down_idx"], order, in_tgt, genes_bg, pad_id
+        )
+        for idx in order:
+            directions.append(f"{int(k_up[idx])}+ / {int(k_dn[idx])}-")
+            overlaps.append(int(k_ei[idx]))
+            list_sizes.append(int(n_ei[idx]))
+            odds_ratios.append(float(or_ei[idx]))
+            pvals.append(float(p_ei[idx]))
+            fdrs.append(float(fdr_ei[idx]))
+    else:
+        for pos_i, idx in enumerate(order):
+            if mode == "up" or (mode == "all" and is_up[pos_i]):
+                d_label = "up (+)" if k_up[idx] > 0 else "none"
+                overlaps.append(int(k_up[idx]))
+                list_sizes.append(int(n_up[idx]))
+                odds_ratios.append(float(or_up[idx]))
+                pvals.append(float(p_up[idx]))
+                fdrs.append(float(fdr_up[idx]))
+                other_overlaps.append(int(k_dn[idx]))
+                hits = [str(genes_bg[j]) for j in ds["up_idx"][idx] if j != pad_id and in_tgt[j]]
             else:
-                d_label = "down (-)" if k_dn[idx] > 0 else "none"
-            overlaps.append(int(k_dn[idx]))
-            list_sizes.append(int(n_dn[idx]))
-            odds_ratios.append(float(or_dn[idx]))
-            pvals.append(float(p_dn[idx]))
-            fdrs.append(float(fdr_dn[idx]))
-            other_overlaps.append(int(k_up[idx]))
-            hits = [str(genes_bg[j]) for j in ds["down_idx"][idx] if j != pad_id and in_tgt[j]]
-        directions.append(d_label)
-        matched_lists.append(", ".join(hits))
+                if mode == "all" and k_up[idx] > 0 and p_up[idx] == p_dn[idx]:
+                    d_label = "both (tie)"
+                else:
+                    d_label = "down (-)" if k_dn[idx] > 0 else "none"
+                overlaps.append(int(k_dn[idx]))
+                list_sizes.append(int(n_dn[idx]))
+                odds_ratios.append(float(or_dn[idx]))
+                pvals.append(float(p_dn[idx]))
+                fdrs.append(float(fdr_dn[idx]))
+                other_overlaps.append(int(k_up[idx]))
+                hits = [str(genes_bg[j]) for j in ds["down_idx"][idx] if j != pad_id and in_tgt[j]]
+            directions.append(d_label)
+            matched_lists.append(", ".join(hits))
 
     is_drug = ds["chembl_ids"] is not None
     cols = {}
@@ -631,7 +710,8 @@ def build_perturbation_display_df(filename, res, mode="all", top_n=50):
     cols["odds_ratio"] = odds_ratios
     cols["pvalue"] = pvals
     cols["fdr_bh"] = fdrs
-    cols["other_dir_overlap"] = other_overlaps
+    if mode != "either":
+        cols["other_dir_overlap"] = other_overlaps
     cols["matched_genes"] = matched_lists
     return pd.DataFrame(cols)
 
@@ -643,7 +723,7 @@ def build_perturbation_results_csv(filename, target_genes_upper_key, custom_bg_u
     if ds is None or res is None or res.get("empty"):
         return b""
 
-    p_up, p_dn = res["p_up"], res["p_dn"]
+    p_up, p_dn, p_ei = res["p_up"], res["p_dn"], res["p_ei"]
     best_p = np.minimum(p_up, p_dn)
     best_k = np.where(p_up <= p_dn, res["k_up"], res["k_dn"])
     order = np.lexsort((-best_k, best_p))
@@ -679,6 +759,11 @@ def build_perturbation_results_csv(filename, target_genes_upper_key, custom_bg_u
             "down_odds_ratio": res["or_dn"][order],
             "down_pvalue": p_dn[order],
             "down_fdr_bh": res["fdr_dn"][order],
+            "either_overlap": res["k_ei"][order],
+            "either_list_size": res["n_ei"][order],
+            "either_odds_ratio": res["or_ei"][order],
+            "either_pvalue": p_ei[order],
+            "either_fdr_bh": res["fdr_ei"][order],
             "up_matched_genes": _format_matched_genes(
                 ds["up_idx"], order, in_tgt, genes_bg, pad_id
             ),
@@ -687,6 +772,301 @@ def build_perturbation_results_csv(filename, target_genes_upper_key, custom_bg_u
             ),
         }
     )
+    return pd.DataFrame(data).to_csv(index=False).encode("utf-8")
+
+
+@st.cache_data
+def run_downstream_ko_fisher_screen(filename, target_genes_upper_key, custom_bg_upper_key):
+    """Treat input genes as knockouts and test which downstream genes are most commonly affected.
+
+    For each downstream gene g, runs a vectorized one-sided Fisher's exact test comparing
+    how many of the M input knockouts affect g versus all N background knockouts.
+    """
+    t0 = time.perf_counter()
+    ds = load_perturbation_dataset(filename)
+    if ds is None:
+        return None
+
+    pert_to_idx = ds["pert_to_idx"]
+    n_perts_total = len(ds["perturbations"])
+    n_genes = len(ds["genes_bg"])
+    up_safe = ds["up_safe"]
+    down_safe = ds["down_safe"]
+    either_safe = ds["either_safe"]
+
+    if custom_bg_upper_key is None:
+        n_ko_bg = n_perts_total
+        bg_up = ds["gene_freq_up"]
+        bg_dn = ds["gene_freq_dn"]
+        bg_ei = ds["gene_freq_either"]
+        ko_rows = np.array(
+            [pert_to_idx[g] for g in target_genes_upper_key if g in pert_to_idx],
+            dtype=np.int32,
+        )
+    else:
+        bg_ko_rows = np.array(
+            [pert_to_idx[g] for g in custom_bg_upper_key if g in pert_to_idx],
+            dtype=np.int32,
+        )
+        n_ko_bg = len(bg_ko_rows)
+        if n_ko_bg == 0:
+            return {"empty": True, "n_ko_matched": 0, "n_ko_bg": 0, "n_genes": n_genes}
+        sub_up_bg = up_safe[bg_ko_rows]
+        sub_dn_bg = down_safe[bg_ko_rows]
+        sub_ei_bg = either_safe[bg_ko_rows]
+        bg_up = np.bincount(sub_up_bg[sub_up_bg < n_genes], minlength=n_genes).astype(np.int32)
+        bg_dn = np.bincount(sub_dn_bg[sub_dn_bg < n_genes], minlength=n_genes).astype(np.int32)
+        bg_ei = np.bincount(sub_ei_bg[sub_ei_bg < n_genes], minlength=n_genes).astype(np.int32)
+        bg_ko_set = set(bg_ko_rows.tolist())
+        ko_rows = np.array(
+            [
+                pert_to_idx[g]
+                for g in target_genes_upper_key
+                if g in pert_to_idx and pert_to_idx[g] in bg_ko_set
+            ],
+            dtype=np.int32,
+        )
+
+    m_ko = len(ko_rows)
+    if m_ko == 0 or m_ko >= n_ko_bg:
+        return {"empty": True, "n_ko_matched": m_ko, "n_ko_bg": n_ko_bg, "n_genes": n_genes}
+
+    sub_up = up_safe[ko_rows]
+    sub_dn = down_safe[ko_rows]
+    sub_ei = either_safe[ko_rows]
+
+    k_up = np.bincount(sub_up[sub_up < n_genes], minlength=n_genes).astype(np.int32)
+    k_dn = np.bincount(sub_dn[sub_dn < n_genes], minlength=n_genes).astype(np.int32)
+    k_ei = np.bincount(sub_ei[sub_ei < n_genes], minlength=n_genes).astype(np.int32)
+
+    p_up = np.ones(n_genes, dtype=np.float64)
+    p_dn = np.ones(n_genes, dtype=np.float64)
+    p_ei = np.ones(n_genes, dtype=np.float64)
+    m_up = (k_up > 0) & (bg_up > 0)
+    m_dn = (k_dn > 0) & (bg_dn > 0)
+    m_ei = (k_ei > 0) & (bg_ei > 0)
+    if np.any(m_up):
+        p_up[m_up] = hypergeom.sf(k_up[m_up] - 1, n_ko_bg, m_ko, bg_up[m_up])
+    if np.any(m_dn):
+        p_dn[m_dn] = hypergeom.sf(k_dn[m_dn] - 1, n_ko_bg, m_ko, bg_dn[m_dn])
+    if np.any(m_ei):
+        p_ei[m_ei] = hypergeom.sf(k_ei[m_ei] - 1, n_ko_bg, m_ko, bg_ei[m_ei])
+
+    fdr_signed = multitest.multipletests(np.concatenate([p_up, p_dn]), method="fdr_bh")[1]
+    fdr_up = fdr_signed[:n_genes]
+    fdr_dn = fdr_signed[n_genes:]
+    fdr_ei = multitest.multipletests(p_ei, method="fdr_bh")[1]
+
+    or_up = _vectorized_odds_ratio(k_up, m_ko, bg_up, n_ko_bg)
+    or_dn = _vectorized_odds_ratio(k_dn, m_ko, bg_dn, n_ko_bg)
+    or_ei = _vectorized_odds_ratio(k_ei, m_ko, bg_ei, n_ko_bg)
+
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    print(
+        f"[cellgemma] Downstream KO screen {filename}: M_ko={m_ko}, N_ko={n_ko_bg:,}, "
+        f"G={n_genes:,} in {elapsed_ms:.1f} ms",
+        flush=True,
+    )
+    return {
+        "empty": False,
+        "n_ko_matched": m_ko,
+        "n_ko_bg": n_ko_bg,
+        "n_genes": n_genes,
+        "ko_rows": ko_rows,
+        "elapsed_ms": elapsed_ms,
+        "k_up": k_up,
+        "k_dn": k_dn,
+        "k_ei": k_ei,
+        "bg_up": bg_up,
+        "bg_dn": bg_dn,
+        "bg_ei": bg_ei,
+        "p_up": p_up,
+        "p_dn": p_dn,
+        "p_ei": p_ei,
+        "fdr_up": fdr_up,
+        "fdr_dn": fdr_dn,
+        "fdr_ei": fdr_ei,
+        "or_up": or_up,
+        "or_dn": or_dn,
+        "or_ei": or_ei,
+    }
+
+
+def _driving_knockouts_for_genes(ds, ko_rows, gene_indices, mode_per_row):
+    perts = ds["perturbations"]
+    up_sub = ds["up_idx"][ko_rows]
+    dn_sub = ds["down_idx"][ko_rows]
+    ko_names = [str(perts[r]) for r in ko_rows]
+    out = []
+    for g_idx, m in zip(gene_indices, mode_per_row):
+        if m == "up":
+            hits = [ko_names[i] for i in range(len(ko_rows)) if np.any(up_sub[i] == g_idx)]
+        elif m == "down":
+            hits = [ko_names[i] for i in range(len(ko_rows)) if np.any(dn_sub[i] == g_idx)]
+        else:
+            hits = []
+            for i in range(len(ko_rows)):
+                in_u = bool(np.any(up_sub[i] == g_idx))
+                in_d = bool(np.any(dn_sub[i] == g_idx))
+                if in_u and in_d:
+                    hits.append(f"+/-{ko_names[i]}")
+                elif in_u:
+                    hits.append(f"+{ko_names[i]}")
+                elif in_d:
+                    hits.append(f"-{ko_names[i]}")
+        out.append(", ".join(hits))
+    return out
+
+
+def build_downstream_ko_display_df(filename, res, mode="all", min_ko_hits=2, top_n=50):
+    ds = load_perturbation_dataset(filename)
+    genes_bg = ds["genes_bg"]
+    m_ko = res["n_ko_matched"]
+    n_ko_bg = res["n_ko_bg"]
+    ko_rows = res["ko_rows"]
+    k_up, k_dn, k_ei = res["k_up"], res["k_dn"], res["k_ei"]
+    bg_up, bg_dn, bg_ei = res["bg_up"], res["bg_dn"], res["bg_ei"]
+    p_up, p_dn, p_ei = res["p_up"], res["p_dn"], res["p_ei"]
+    fdr_up, fdr_dn, fdr_ei = res["fdr_up"], res["fdr_dn"], res["fdr_ei"]
+    or_up, or_dn, or_ei = res["or_up"], res["or_dn"], res["or_ei"]
+
+    if mode == "up":
+        cand = np.flatnonzero(k_up >= min_ko_hits)
+        order = cand[np.lexsort((-or_up[cand], -k_up[cand], p_up[cand]))][:top_n]
+        row_modes = ["up"] * len(order)
+    elif mode == "down":
+        cand = np.flatnonzero(k_dn >= min_ko_hits)
+        order = cand[np.lexsort((-or_dn[cand], -k_dn[cand], p_dn[cand]))][:top_n]
+        row_modes = ["down"] * len(order)
+    elif mode == "either":
+        cand = np.flatnonzero(k_ei >= min_ko_hits)
+        order = cand[np.lexsort((-or_ei[cand], -k_ei[cand], p_ei[cand]))][:top_n]
+        row_modes = ["either"] * len(order)
+    else:
+        best_p = np.minimum(p_up, p_dn)
+        best_k = np.where(p_up <= p_dn, k_up, k_dn)
+        best_or = np.where(p_up <= p_dn, or_up, or_dn)
+        cand = np.flatnonzero(best_k >= min_ko_hits)
+        order = cand[np.lexsort((-best_or[cand], -best_k[cand], best_p[cand]))][:top_n]
+        row_modes = ["up" if p_up[idx] < p_dn[idx] else "down" for idx in order]
+
+    directions = []
+    ko_hits = []
+    ko_pcts = []
+    bg_hits = []
+    bg_pcts = []
+    odds_ratios = []
+    pvals = []
+    fdrs = []
+    other_hits = []
+
+    for idx, rm in zip(order, row_modes):
+        if rm == "either":
+            directions.append(f"{int(k_up[idx])}+ / {int(k_dn[idx])}-")
+            kh = int(k_ei[idx])
+            bh = int(bg_ei[idx])
+            odds_ratios.append(float(or_ei[idx]))
+            pvals.append(float(p_ei[idx]))
+            fdrs.append(float(fdr_ei[idx]))
+        elif rm == "up":
+            directions.append("up (+)")
+            kh = int(k_up[idx])
+            bh = int(bg_up[idx])
+            odds_ratios.append(float(or_up[idx]))
+            pvals.append(float(p_up[idx]))
+            fdrs.append(float(fdr_up[idx]))
+            other_hits.append(int(k_dn[idx]))
+        else:
+            if mode == "all" and k_up[idx] > 0 and p_up[idx] == p_dn[idx]:
+                directions.append("both (tie)")
+            else:
+                directions.append("down (-)")
+            kh = int(k_dn[idx])
+            bh = int(bg_dn[idx])
+            odds_ratios.append(float(or_dn[idx]))
+            pvals.append(float(p_dn[idx]))
+            fdrs.append(float(fdr_dn[idx]))
+            other_hits.append(int(k_up[idx]))
+        ko_hits.append(kh)
+        ko_pcts.append(100.0 * kh / m_ko)
+        bg_hits.append(bh)
+        bg_pcts.append(100.0 * bh / n_ko_bg)
+
+    drivers = _driving_knockouts_for_genes(ds, ko_rows, order, row_modes)
+    cols = {
+        "affected_gene": genes_bg[order],
+        "direction": directions,
+        "input_ko_hits": ko_hits,
+        "input_ko_pct": ko_pcts,
+        "bg_ko_hits": bg_hits,
+        "bg_ko_pct": bg_pcts,
+        "odds_ratio": odds_ratios,
+        "pvalue": pvals,
+        "fdr_bh": fdrs,
+    }
+    if mode != "either":
+        cols["other_dir_hits"] = other_hits
+    cols["driving_knockouts"] = drivers
+    return pd.DataFrame(cols)
+
+
+@st.cache_data
+def build_downstream_ko_results_csv(filename, target_genes_upper_key, custom_bg_upper_key):
+    ds = load_perturbation_dataset(filename)
+    res = run_downstream_ko_fisher_screen(filename, target_genes_upper_key, custom_bg_upper_key)
+    if ds is None or res is None or res.get("empty"):
+        return b""
+
+    p_up, p_dn, p_ei = res["p_up"], res["p_dn"], res["p_ei"]
+    best_p = np.minimum(p_up, p_dn)
+    best_k = np.where(p_up <= p_dn, res["k_up"], res["k_dn"])
+    order = np.lexsort((-best_k, best_p))
+
+    direction = np.where(
+        p_up[order] < p_dn[order],
+        "up",
+        np.where(p_dn[order] < p_up[order], "down", "none"),
+    )
+    ko_rows = res["ko_rows"]
+    nz_up = order[res["k_up"][order] > 0]
+    nz_dn = order[res["k_dn"][order] > 0]
+    up_driver_map = dict(
+        zip(nz_up.tolist(), _driving_knockouts_for_genes(ds, ko_rows, nz_up, ["up"] * len(nz_up)))
+    )
+    dn_driver_map = dict(
+        zip(
+            nz_dn.tolist(),
+            _driving_knockouts_for_genes(ds, ko_rows, nz_dn, ["down"] * len(nz_dn)),
+        )
+    )
+
+    data = {
+        "affected_gene": ds["genes_bg"][order],
+        "best_direction": direction,
+        "best_pvalue": best_p[order],
+        "best_fdr_bh": np.where(
+            p_up[order] <= p_dn[order], res["fdr_up"][order], res["fdr_dn"][order]
+        ),
+        "input_ko_total": res["n_ko_matched"],
+        "bg_ko_total": res["n_ko_bg"],
+        "up_input_ko_hits": res["k_up"][order],
+        "up_bg_ko_hits": res["bg_up"][order],
+        "up_odds_ratio": res["or_up"][order],
+        "up_pvalue": p_up[order],
+        "up_fdr_bh": res["fdr_up"][order],
+        "down_input_ko_hits": res["k_dn"][order],
+        "down_bg_ko_hits": res["bg_dn"][order],
+        "down_odds_ratio": res["or_dn"][order],
+        "down_pvalue": p_dn[order],
+        "down_fdr_bh": res["fdr_dn"][order],
+        "either_input_ko_hits": res["k_ei"][order],
+        "either_bg_ko_hits": res["bg_ei"][order],
+        "either_odds_ratio": res["or_ei"][order],
+        "either_pvalue": p_ei[order],
+        "either_fdr_bh": res["fdr_ei"][order],
+        "up_driving_knockouts": [up_driver_map.get(int(g), "") for g in order],
+        "down_driving_knockouts": [dn_driver_map.get(int(g), "") for g in order],
+    }
     return pd.DataFrame(data).to_csv(index=False).encode("utf-8")
 
 
@@ -728,7 +1108,7 @@ Given a set of proteins, this tool seeks to answer these questions:
 * is there an enrichment of amino acid composition?
 * can amino acid composition, plus sequence length discriminate the input proteins from the rest of the proteome?
 * can the CellGemma-E4B gene embeddings, without finetuning, discriminate the input genes from the rest of the proteome?
-* which CellGemma-E4B predicted single-gene knockdowns (K562) or approved small-molecule drugs (Tahoe) upregulate or downregulate the input genes?
+* which CellGemma-E4B predicted single-gene knockdowns (K562) or approved small-molecule drugs (Tahoe) disrupt the input genes, and which downstream genes are most commonly affected when the input genes themselves are knocked out?
 
 Source code is on [github](https://github.com/leonfrench/polyprotein_stats)
 
@@ -1050,8 +1430,9 @@ st.write(
     """#### Predicted perturbation enrichment (CellGemma-E4B Stage 1)
 
 Using precomputed CellGemma-E4B Stage 1 predictions (top 100 upregulated and top 100 downregulated residual genes per perturbation),
-the tables below run vectorized one-sided Fisher's exact tests to identify gene knockdowns (K562 CRISPRi, 19,881 genes) and approved small-molecule drugs
-(Tahoe, 2,081 compounds at 0.5 uM) predicted to upregulate (+) or downregulate (-) the input gene set. Benjamini-Hochberg FDR is adjusted across all perturbations and both directions.
+the tabs below run vectorized one-sided Fisher's exact tests in up (+), down (-), and combined either-direction (deduplicated full top 200) modes:
+(1) upstream K562 gene knockdowns (19,881 genes) that disrupt the input gene set, (2) common downstream genes (18,238 genes) most affected when the input genes themselves are knocked out in K562,
+and (3) approved small-molecule drugs (Tahoe, 2,081 compounds at 0.5 uM) that disrupt the input gene set.
 
 """
 )
@@ -1079,20 +1460,14 @@ def _render_perturbation_tab(filename, tab_key, label_plural, download_name, is_
         )
         return
 
-    best_p = np.minimum(res["p_up"], res["p_dn"])
-    best_fdr = np.where(res["p_up"] <= res["p_dn"], res["fdr_up"], res["fdr_dn"])
-    n_p01 = int((best_p < 0.01).sum())
-    n_fdr05 = int((best_fdr < 0.05).sum())
-
-    st.caption(
-        f"Matched {res['n_target_matched']}/{len(target_genes_upper_key)} target genes in "
-        f"{res['n_bg']:,} background genes | {res['n_perts']:,} {label_plural} tested in "
-        f"{res['elapsed_ms']:.1f} ms | p < 0.01: {n_p01:,} | FDR < 0.05: {n_fdr05:,}"
-    )
-
     dir_choice = st.radio(
         "Direction filter",
-        options=["All (best direction)", "Upregulating (+)", "Downregulating (-)"],
+        options=[
+            "All (best direction)",
+            "Upregulating (+)",
+            "Downregulating (-)",
+            "Either direction (full 200)",
+        ],
         horizontal=True,
         key=f"pert-dir-{tab_key}",
         label_visibility="collapsed",
@@ -1100,7 +1475,30 @@ def _render_perturbation_tab(filename, tab_key, label_plural, download_name, is_
     mode = (
         "up"
         if dir_choice == "Upregulating (+)"
-        else ("down" if dir_choice == "Downregulating (-)" else "all")
+        else (
+            "down"
+            if dir_choice == "Downregulating (-)"
+            else ("either" if dir_choice == "Either direction (full 200)" else "all")
+        )
+    )
+
+    if mode == "either":
+        active_p, active_fdr = res["p_ei"], res["fdr_ei"]
+    elif mode == "up":
+        active_p, active_fdr = res["p_up"], res["fdr_up"]
+    elif mode == "down":
+        active_p, active_fdr = res["p_dn"], res["fdr_dn"]
+    else:
+        active_p = np.minimum(res["p_up"], res["p_dn"])
+        active_fdr = np.where(res["p_up"] <= res["p_dn"], res["fdr_up"], res["fdr_dn"])
+
+    n_p01 = int((active_p < 0.01).sum())
+    n_fdr05 = int((active_fdr < 0.05).sum())
+
+    st.caption(
+        f"Matched {res['n_target_matched']}/{len(target_genes_upper_key)} target genes in "
+        f"{res['n_bg']:,} background genes | {res['n_perts']:,} {label_plural} tested in "
+        f"{res['elapsed_ms']:.1f} ms | p < 0.01: {n_p01:,} | FDR < 0.05: {n_fdr05:,}"
     )
 
     display_df = build_perturbation_display_df(filename, res, mode=mode, top_n=50)
@@ -1134,11 +1532,108 @@ def _render_perturbation_tab(filename, tab_key, label_plural, download_name, is_
     )
 
 
+def _render_downstream_ko_tab(filename, tab_key, download_name):
+    res = run_downstream_ko_fisher_screen(filename, target_genes_upper_key, custom_bg_upper_key)
+    if res is None:
+        st.info(f"Precomputed perturbation file {filename} not found.")
+        return
+    if res.get("empty"):
+        st.warning(
+            f"Provide at least one input gene present in the {res['n_ko_bg']:,} K562 knockouts "
+            f"(and fewer than the full knockout background) to run downstream target enrichment."
+        )
+        return
+
+    c1, c2 = st.columns([3, 1])
+    with c1:
+        dir_choice = st.radio(
+            "Direction filter",
+            options=[
+                "All (best direction)",
+                "Upregulated (+)",
+                "Downregulated (-)",
+                "Either direction (full 200)",
+            ],
+            horizontal=True,
+            key=f"downstream-dir-{tab_key}",
+            label_visibility="collapsed",
+        )
+    with c2:
+        require_common = st.checkbox(
+            "Only common hits (>= 2 KOs)",
+            value=res["n_ko_matched"] >= 2,
+            disabled=res["n_ko_matched"] < 2,
+            key=f"downstream-common-{tab_key}",
+        )
+
+    mode = (
+        "up"
+        if dir_choice == "Upregulated (+)"
+        else (
+            "down"
+            if dir_choice == "Downregulated (-)"
+            else ("either" if dir_choice == "Either direction (full 200)" else "all")
+        )
+    )
+    min_hits = 2 if (require_common and res["n_ko_matched"] >= 2) else 1
+
+    if mode == "either":
+        active_p, active_fdr, active_k = res["p_ei"], res["fdr_ei"], res["k_ei"]
+    elif mode == "up":
+        active_p, active_fdr, active_k = res["p_up"], res["fdr_up"], res["k_up"]
+    elif mode == "down":
+        active_p, active_fdr, active_k = res["p_dn"], res["fdr_dn"], res["k_dn"]
+    else:
+        active_p = np.minimum(res["p_up"], res["p_dn"])
+        active_fdr = np.where(res["p_up"] <= res["p_dn"], res["fdr_up"], res["fdr_dn"])
+        active_k = np.where(res["p_up"] <= res["p_dn"], res["k_up"], res["k_dn"])
+
+    eligible = active_k >= min_hits
+    n_p01 = int(((active_p < 0.01) & eligible).sum())
+    n_fdr05 = int(((active_fdr < 0.05) & eligible).sum())
+
+    st.caption(
+        f"Matched {res['n_ko_matched']}/{len(target_genes_upper_key)} input genes as K562 knockouts "
+        f"(vs {res['n_ko_bg']:,} background knockouts) | {res['n_genes']:,} downstream genes tested "
+        f"in {res['elapsed_ms']:.1f} ms | >= {min_hits} KOs with p < 0.01: {n_p01:,} | FDR < 0.05: {n_fdr05:,}"
+    )
+
+    display_df = build_downstream_ko_display_df(
+        filename, res, mode=mode, min_ko_hits=min_hits, top_n=50
+    )
+    col_cfg = {
+        "input_ko_pct": st.column_config.NumberColumn("input_ko_%", format="%.1f%%"),
+        "bg_ko_pct": st.column_config.NumberColumn("bg_ko_%", format="%.1f%%"),
+        "odds_ratio": st.column_config.NumberColumn("odds_ratio", format="%.2f"),
+        "pvalue": st.column_config.NumberColumn("pvalue", format="%.2e"),
+        "fdr_bh": st.column_config.NumberColumn("fdr_bh", format="%.2e"),
+    }
+
+    st.dataframe(
+        display_df,
+        hide_index=True,
+        width="stretch",
+        column_config=col_cfg,
+    )
+
+    st.download_button(
+        f"Download all {res['n_genes']:,} downstream affected genes Fisher's exact results",
+        data=lambda fn=filename: build_downstream_ko_results_csv(
+            fn, target_genes_upper_key, custom_bg_upper_key
+        ),
+        file_name=download_name,
+        mime="text/csv",
+        key=f"downstream-download-{tab_key}",
+        on_click="ignore",
+    )
+
+
 if k562_pert_ds is not None or tahoe_pert_ds is not None:
-    tab_k562, tab_tahoe = st.tabs(
+    tab_k562, tab_downstream, tab_tahoe = st.tabs(
         [
-            "Gene knockdowns (K562, 19,881 genes)",
-            "Approved drugs (Tahoe, 2,081 drugs)",
+            "Upstream knockdowns (K562, 19,881)",
+            "Downstream targets of input KOs (K562, 18,238)",
+            "Approved drugs (Tahoe, 2,081)",
         ]
     )
     with tab_k562:
@@ -1146,8 +1641,14 @@ if k562_pert_ds is not None or tahoe_pert_ds is not None:
             K562_KO_PERT_FILE,
             tab_key="k562-ko",
             label_plural="gene knockdowns",
-            download_name="cellgemma_k562_knockdowns_fisher.csv",
+            download_name="cellgemma_k562_upstream_knockdowns_fisher.csv",
             is_drug=False,
+        )
+    with tab_downstream:
+        _render_downstream_ko_tab(
+            K562_KO_PERT_FILE,
+            tab_key="k562-downstream",
+            download_name="cellgemma_k562_downstream_targets_of_input_kos_fisher.csv",
         )
     with tab_tahoe:
         _render_perturbation_tab(
