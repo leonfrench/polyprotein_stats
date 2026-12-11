@@ -637,7 +637,32 @@ def run_perturbation_fisher_screen(filename, target_genes_upper_key, custom_bg_u
     }
 
 
-def build_perturbation_display_df(filename, res, mode="all", top_n=50):
+def _recompute_fdr_for_subset(res, subset_indices):
+    """Recompute BH FDR strictly within the filtered hypothesis universe subset_indices."""
+    n_sub = len(subset_indices)
+    out = dict(res)
+    fdr_up = np.ones_like(res["fdr_up"])
+    fdr_dn = np.ones_like(res["fdr_dn"])
+    fdr_ei = np.ones_like(res["fdr_ei"])
+    if n_sub > 0:
+        fdr_signed = multitest.multipletests(
+            np.concatenate([res["p_up"][subset_indices], res["p_dn"][subset_indices]]),
+            method="fdr_bh",
+        )[1]
+        fdr_up[subset_indices] = fdr_signed[:n_sub]
+        fdr_dn[subset_indices] = fdr_signed[n_sub:]
+        fdr_ei[subset_indices] = multitest.multipletests(
+            res["p_ei"][subset_indices], method="fdr_bh"
+        )[1]
+    out["fdr_up"] = fdr_up
+    out["fdr_dn"] = fdr_dn
+    out["fdr_ei"] = fdr_ei
+    return out
+
+
+def build_perturbation_display_df(
+    filename, res, mode="all", top_n=50, subset_indices=None
+):
     ds = load_perturbation_dataset(filename)
     perts = ds["perturbations"]
     genes_bg = ds["genes_bg"]
@@ -649,20 +674,26 @@ def build_perturbation_display_df(filename, res, mode="all", top_n=50):
     fdr_up, fdr_dn, fdr_ei = res["fdr_up"], res["fdr_dn"], res["fdr_ei"]
     or_up, or_dn, or_ei = res["or_up"], res["or_dn"], res["or_ei"]
 
-    if mode == "up":
-        order = np.lexsort((-or_up, -k_up, p_up))[:top_n]
+    cand = np.arange(len(perts), dtype=np.int32) if subset_indices is None else subset_indices
+    limit = len(cand) if subset_indices is not None and len(cand) <= 200 else top_n
+
+    if len(cand) == 0:
+        order = np.array([], dtype=np.int32)
+        is_up = np.array([], dtype=bool)
+    elif mode == "up":
+        order = cand[np.lexsort((-or_up[cand], -k_up[cand], p_up[cand]))][:limit]
         is_up = np.ones(len(order), dtype=bool)
     elif mode == "down":
-        order = np.lexsort((-or_dn, -k_dn, p_dn))[:top_n]
+        order = cand[np.lexsort((-or_dn[cand], -k_dn[cand], p_dn[cand]))][:limit]
         is_up = np.zeros(len(order), dtype=bool)
     elif mode == "either":
-        order = np.lexsort((-or_ei, -k_ei, p_ei))[:top_n]
+        order = cand[np.lexsort((-or_ei[cand], -k_ei[cand], p_ei[cand]))][:limit]
         is_up = np.zeros(len(order), dtype=bool)
     else:
-        best_p = np.minimum(p_up, p_dn)
-        best_k = np.where(p_up <= p_dn, k_up, k_dn)
-        best_or = np.where(p_up <= p_dn, or_up, or_dn)
-        order = np.lexsort((-best_or, -best_k, best_p))[:top_n]
+        best_p = np.minimum(p_up[cand], p_dn[cand])
+        best_k = np.where(p_up[cand] <= p_dn[cand], k_up[cand], k_dn[cand])
+        best_or = np.where(p_up[cand] <= p_dn[cand], or_up[cand], or_dn[cand])
+        order = cand[np.lexsort((-best_or, -best_k, best_p))][:limit]
         is_up = p_up[order] < p_dn[order]
 
     directions = []
@@ -732,16 +763,28 @@ def build_perturbation_display_df(filename, res, mode="all", top_n=50):
 
 
 @st.cache_data
-def build_perturbation_results_csv(filename, target_genes_upper_key, custom_bg_upper_key):
+def build_perturbation_results_csv(
+    filename, target_genes_upper_key, custom_bg_upper_key, only_input_genes=False
+):
     ds = load_perturbation_dataset(filename)
     res = run_perturbation_fisher_screen(filename, target_genes_upper_key, custom_bg_upper_key)
     if ds is None or res is None or res.get("empty"):
         return b""
 
+    if only_input_genes:
+        pert_to_idx = ds["pert_to_idx"]
+        cand = np.array(
+            [pert_to_idx[g] for g in target_genes_upper_key if g in pert_to_idx],
+            dtype=np.int32,
+        )
+        res = _recompute_fdr_for_subset(res, cand)
+    else:
+        cand = np.arange(len(ds["perturbations"]), dtype=np.int32)
+
     p_up, p_dn, p_ei = res["p_up"], res["p_dn"], res["p_ei"]
     best_p = np.minimum(p_up, p_dn)
     best_k = np.where(p_up <= p_dn, res["k_up"], res["k_dn"])
-    order = np.lexsort((-best_k, best_p))
+    order = cand[np.lexsort((-best_k[cand], best_p[cand]))] if len(cand) > 0 else cand
 
     direction = np.where(
         p_up[order] < p_dn[order],
@@ -933,7 +976,9 @@ def _driving_knockouts_for_genes(ds, ko_rows, gene_indices, mode_per_row):
     return out
 
 
-def build_downstream_ko_display_df(filename, res, mode="all", min_ko_hits=2, top_n=50):
+def build_downstream_ko_display_df(
+    filename, res, mode="all", min_ko_hits=2, top_n=50, subset_indices=None
+):
     ds = load_perturbation_dataset(filename)
     genes_bg = ds["genes_bg"]
     m_ko = res["n_ko_matched"]
@@ -945,24 +990,27 @@ def build_downstream_ko_display_df(filename, res, mode="all", min_ko_hits=2, top
     fdr_up, fdr_dn, fdr_ei = res["fdr_up"], res["fdr_dn"], res["fdr_ei"]
     or_up, or_dn, or_ei = res["or_up"], res["or_dn"], res["or_ei"]
 
+    base = np.arange(len(genes_bg), dtype=np.int32) if subset_indices is None else subset_indices
+    limit = len(base) if subset_indices is not None and len(base) <= 200 else top_n
+
     if mode == "up":
-        cand = np.flatnonzero(k_up >= min_ko_hits)
-        order = cand[np.lexsort((-or_up[cand], -k_up[cand], p_up[cand]))][:top_n]
+        cand = base[k_up[base] >= min_ko_hits]
+        order = cand[np.lexsort((-or_up[cand], -k_up[cand], p_up[cand]))][:limit] if len(cand) else cand
         row_modes = ["up"] * len(order)
     elif mode == "down":
-        cand = np.flatnonzero(k_dn >= min_ko_hits)
-        order = cand[np.lexsort((-or_dn[cand], -k_dn[cand], p_dn[cand]))][:top_n]
+        cand = base[k_dn[base] >= min_ko_hits]
+        order = cand[np.lexsort((-or_dn[cand], -k_dn[cand], p_dn[cand]))][:limit] if len(cand) else cand
         row_modes = ["down"] * len(order)
     elif mode == "either":
-        cand = np.flatnonzero(k_ei >= min_ko_hits)
-        order = cand[np.lexsort((-or_ei[cand], -k_ei[cand], p_ei[cand]))][:top_n]
+        cand = base[k_ei[base] >= min_ko_hits]
+        order = cand[np.lexsort((-or_ei[cand], -k_ei[cand], p_ei[cand]))][:limit] if len(cand) else cand
         row_modes = ["either"] * len(order)
     else:
         best_p = np.minimum(p_up, p_dn)
         best_k = np.where(p_up <= p_dn, k_up, k_dn)
         best_or = np.where(p_up <= p_dn, or_up, or_dn)
-        cand = np.flatnonzero(best_k >= min_ko_hits)
-        order = cand[np.lexsort((-best_or[cand], -best_k[cand], best_p[cand]))][:top_n]
+        cand = base[best_k[base] >= min_ko_hits]
+        order = cand[np.lexsort((-best_or[cand], -best_k[cand], best_p[cand]))][:limit] if len(cand) else cand
         row_modes = ["up" if p_up[idx] < p_dn[idx] else "down" for idx in order]
 
     directions = []
@@ -1026,16 +1074,28 @@ def build_downstream_ko_display_df(filename, res, mode="all", min_ko_hits=2, top
 
 
 @st.cache_data
-def build_downstream_ko_results_csv(filename, target_genes_upper_key, custom_bg_upper_key):
+def build_downstream_ko_results_csv(
+    filename, target_genes_upper_key, custom_bg_upper_key, only_input_genes=False
+):
     ds = load_perturbation_dataset(filename)
     res = run_downstream_ko_fisher_screen(filename, target_genes_upper_key, custom_bg_upper_key)
     if ds is None or res is None or res.get("empty"):
         return b""
 
+    if only_input_genes:
+        gene_to_idx = ds["gene_to_idx"]
+        cand = np.array(
+            [gene_to_idx[g] for g in target_genes_upper_key if g in gene_to_idx],
+            dtype=np.int32,
+        )
+        res = _recompute_fdr_for_subset(res, cand)
+    else:
+        cand = np.arange(len(ds["genes_bg"]), dtype=np.int32)
+
     p_up, p_dn, p_ei = res["p_up"], res["p_dn"], res["p_ei"]
     best_p = np.minimum(p_up, p_dn)
     best_k = np.where(p_up <= p_dn, res["k_up"], res["k_dn"])
-    order = np.lexsort((-best_k, best_p))
+    order = cand[np.lexsort((-best_k[cand], best_p[cand]))] if len(cand) > 0 else cand
 
     direction = np.where(
         p_up[order] < p_dn[order],
@@ -1477,18 +1537,42 @@ def _render_perturbation_tab(filename, tab_key, label_plural, download_name, is_
         )
         return
 
-    dir_choice = st.radio(
-        "Direction filter",
-        options=[
-            "All (best direction)",
-            "Upregulating (+)",
-            "Downregulating (-)",
-            "Either direction (full 200)",
-        ],
-        horizontal=True,
-        key=f"pert-dir-{tab_key}",
-        label_visibility="collapsed",
-    )
+    only_input_genes = False
+    if is_drug:
+        dir_choice = st.radio(
+            "Direction filter",
+            options=[
+                "All (best direction)",
+                "Upregulating (+)",
+                "Downregulating (-)",
+                "Either direction (full 200)",
+            ],
+            horizontal=True,
+            key=f"pert-dir-{tab_key}",
+            label_visibility="collapsed",
+        )
+    else:
+        c1, c2 = st.columns([3, 1.3])
+        with c1:
+            dir_choice = st.radio(
+                "Direction filter",
+                options=[
+                    "All (best direction)",
+                    "Upregulating (+)",
+                    "Downregulating (-)",
+                    "Either direction (full 200)",
+                ],
+                horizontal=True,
+                key=f"pert-dir-{tab_key}",
+                label_visibility="collapsed",
+            )
+        with c2:
+            only_input_genes = st.checkbox(
+                "Only input genes (redo FDR)",
+                value=False,
+                key=f"pert-only-input-{tab_key}",
+            )
+
     mode = (
         "up"
         if dir_choice == "Upregulating (+)"
@@ -1499,26 +1583,59 @@ def _render_perturbation_tab(filename, tab_key, label_plural, download_name, is_
         )
     )
 
-    if mode == "either":
-        active_p, active_fdr = res["p_ei"], res["fdr_ei"]
-    elif mode == "up":
-        active_p, active_fdr = res["p_up"], res["fdr_up"]
-    elif mode == "down":
-        active_p, active_fdr = res["p_dn"], res["fdr_dn"]
-    else:
-        active_p = np.minimum(res["p_up"], res["p_dn"])
-        active_fdr = np.where(res["p_up"] <= res["p_dn"], res["fdr_up"], res["fdr_dn"])
+    subset_indices = None
+    active_res = res
+    if only_input_genes:
+        ds = load_perturbation_dataset(filename)
+        pert_to_idx = ds["pert_to_idx"]
+        subset_indices = np.array(
+            [pert_to_idx[g] for g in target_genes_upper_key if g in pert_to_idx],
+            dtype=np.int32,
+        )
+        if len(subset_indices) == 0:
+            st.info("None of the input genes are present as knockdowns in this dataset.")
+            return
+        active_res = _recompute_fdr_for_subset(res, subset_indices)
 
-    n_p01 = int((active_p < 0.01).sum())
-    n_fdr05 = int((active_fdr < 0.05).sum())
+    if mode == "either":
+        active_p, active_fdr = active_res["p_ei"], active_res["fdr_ei"]
+    elif mode == "up":
+        active_p, active_fdr = active_res["p_up"], active_res["fdr_up"]
+    elif mode == "down":
+        active_p, active_fdr = active_res["p_dn"], active_res["fdr_dn"]
+    else:
+        active_p = np.minimum(active_res["p_up"], active_res["p_dn"])
+        active_fdr = np.where(
+            active_res["p_up"] <= active_res["p_dn"],
+            active_res["fdr_up"],
+            active_res["fdr_dn"],
+        )
+
+    eval_p = active_p if subset_indices is None else active_p[subset_indices]
+    eval_fdr = active_fdr if subset_indices is None else active_fdr[subset_indices]
+    n_p01 = int((eval_p < 0.01).sum())
+    n_fdr05 = int((eval_fdr < 0.05).sum())
+
+    if subset_indices is None:
+        universe_desc = f"{res['n_perts']:,} {label_plural} tested in {res['elapsed_ms']:.1f} ms"
+        dl_label = f"Download all {res['n_perts']:,} {label_plural} Fisher's exact results"
+        dl_name = download_name
+    else:
+        universe_desc = (
+            f"{len(subset_indices):,}/{res['n_perts']:,} {label_plural} "
+            f"(filtered to input genes, FDR recomputed)"
+        )
+        dl_label = f"Download {len(subset_indices):,} filtered {label_plural} Fisher's exact results"
+        dl_name = download_name.replace(".csv", "_input_genes_only.csv")
 
     st.caption(
         f"Matched {res['n_target_matched']}/{len(target_genes_upper_key)} target genes in "
-        f"{res['n_bg']:,} background genes | {res['n_perts']:,} {label_plural} tested in "
-        f"{res['elapsed_ms']:.1f} ms | p < 0.01: {n_p01:,} | FDR < 0.05: {n_fdr05:,}"
+        f"{res['n_bg']:,} background genes | {universe_desc} | p < 0.01: {n_p01:,} | FDR < 0.05: {n_fdr05:,}"
     )
 
-    display_df = build_perturbation_display_df(filename, res, mode=mode, top_n=50)
+    display_df = build_perturbation_display_df(
+        filename, active_res, mode=mode, top_n=50, subset_indices=subset_indices
+    )
     styled_df = display_df.style.format(
         {
             "odds_ratio": "{:.2f}",
@@ -1541,11 +1658,11 @@ def _render_perturbation_tab(filename, tab_key, label_plural, download_name, is_
     )
 
     st.download_button(
-        f"Download all {res['n_perts']:,} {label_plural} Fisher's exact results",
-        data=lambda fn=filename: build_perturbation_results_csv(
-            fn, target_genes_upper_key, custom_bg_upper_key
+        dl_label,
+        data=lambda fn=filename, only_in=only_input_genes: build_perturbation_results_csv(
+            fn, target_genes_upper_key, custom_bg_upper_key, only_input_genes=only_in
         ),
-        file_name=download_name,
+        file_name=dl_name,
         mime="text/csv",
         key=f"pert-download-{tab_key}",
         on_click="ignore",
@@ -1564,7 +1681,7 @@ def _render_downstream_ko_tab(filename, tab_key, download_name):
         )
         return
 
-    c1, c2 = st.columns([3, 1])
+    c1, c2, c3 = st.columns([2.6, 1.1, 1.2])
     with c1:
         dir_choice = st.radio(
             "Direction filter",
@@ -1585,6 +1702,12 @@ def _render_downstream_ko_tab(filename, tab_key, download_name):
             disabled=res["n_ko_matched"] < 2,
             key=f"downstream-common-{tab_key}",
         )
+    with c3:
+        only_input_genes = st.checkbox(
+            "Only input genes (redo FDR)",
+            value=False,
+            key=f"downstream-only-input-{tab_key}",
+        )
 
     mode = (
         "up"
@@ -1595,59 +1718,108 @@ def _render_downstream_ko_tab(filename, tab_key, download_name):
             else ("either" if dir_choice == "Either direction (full 200)" else "all")
         )
     )
-    min_hits = 2 if (require_common and res["n_ko_matched"] >= 2) else 1
+    min_hits = (
+        2 if (require_common and res["n_ko_matched"] >= 2) else (0 if only_input_genes else 1)
+    )
+
+    subset_indices = None
+    active_res = res
+    if only_input_genes:
+        ds = load_perturbation_dataset(filename)
+        gene_to_idx = ds["gene_to_idx"]
+        subset_indices = np.array(
+            [gene_to_idx[g] for g in target_genes_upper_key if g in gene_to_idx],
+            dtype=np.int32,
+        )
+        if len(subset_indices) == 0:
+            st.info("None of the input genes are present in the downstream gene universe.")
+            return
+        active_res = _recompute_fdr_for_subset(res, subset_indices)
 
     if mode == "either":
-        active_p, active_fdr, active_k = res["p_ei"], res["fdr_ei"], res["k_ei"]
+        active_p, active_fdr, active_k = active_res["p_ei"], active_res["fdr_ei"], active_res["k_ei"]
     elif mode == "up":
-        active_p, active_fdr, active_k = res["p_up"], res["fdr_up"], res["k_up"]
+        active_p, active_fdr, active_k = active_res["p_up"], active_res["fdr_up"], active_res["k_up"]
     elif mode == "down":
-        active_p, active_fdr, active_k = res["p_dn"], res["fdr_dn"], res["k_dn"]
+        active_p, active_fdr, active_k = active_res["p_dn"], active_res["fdr_dn"], active_res["k_dn"]
     else:
-        active_p = np.minimum(res["p_up"], res["p_dn"])
-        active_fdr = np.where(res["p_up"] <= res["p_dn"], res["fdr_up"], res["fdr_dn"])
-        active_k = np.where(res["p_up"] <= res["p_dn"], res["k_up"], res["k_dn"])
+        active_p = np.minimum(active_res["p_up"], active_res["p_dn"])
+        active_fdr = np.where(
+            active_res["p_up"] <= active_res["p_dn"],
+            active_res["fdr_up"],
+            active_res["fdr_dn"],
+        )
+        active_k = np.where(
+            active_res["p_up"] <= active_res["p_dn"],
+            active_res["k_up"],
+            active_res["k_dn"],
+        )
 
-    eligible = active_k >= min_hits
-    n_p01 = int(((active_p < 0.01) & eligible).sum())
-    n_fdr05 = int(((active_fdr < 0.05) & eligible).sum())
+    eval_p = active_p if subset_indices is None else active_p[subset_indices]
+    eval_fdr = active_fdr if subset_indices is None else active_fdr[subset_indices]
+    eval_k = active_k if subset_indices is None else active_k[subset_indices]
+    eligible = eval_k >= min_hits
+    n_p01 = int(((eval_p < 0.01) & eligible).sum())
+    n_fdr05 = int(((eval_fdr < 0.05) & eligible).sum())
+
+    if subset_indices is None:
+        universe_desc = f"{res['n_genes']:,} downstream genes tested in {res['elapsed_ms']:.1f} ms"
+        dl_label = f"Download all {res['n_genes']:,} downstream affected genes Fisher's exact results"
+        dl_name = download_name
+    else:
+        universe_desc = (
+            f"{len(subset_indices):,}/{res['n_genes']:,} downstream genes "
+            f"(filtered to input genes, FDR recomputed)"
+        )
+        dl_label = f"Download {len(subset_indices):,} input-gene downstream Fisher's exact results"
+        dl_name = download_name.replace(".csv", "_input_genes_only.csv")
 
     st.caption(
         f"Matched {res['n_ko_matched']}/{len(target_genes_upper_key)} input genes as K562 knockouts "
-        f"(vs {res['n_ko_bg']:,} background knockouts) | {res['n_genes']:,} downstream genes tested "
-        f"in {res['elapsed_ms']:.1f} ms | >= {min_hits} KOs with p < 0.01: {n_p01:,} | FDR < 0.05: {n_fdr05:,}"
+        f"(vs {res['n_ko_bg']:,} background knockouts) | {universe_desc} | "
+        f">= {min_hits} KOs with p < 0.01: {n_p01:,} | FDR < 0.05: {n_fdr05:,}"
     )
 
     display_df = build_downstream_ko_display_df(
-        filename, res, mode=mode, min_ko_hits=min_hits, top_n=50
+        filename,
+        active_res,
+        mode=mode,
+        min_ko_hits=min_hits,
+        top_n=50,
+        subset_indices=subset_indices,
     )
-    styled_df = display_df.style.format(
-        {
-            "input_ko_pct": "{:.1f}%",
-            "bg_ko_pct": "{:.1f}%",
-            "odds_ratio": "{:.2f}",
-            "pvalue": _format_pval,
-            "fdr_bh": _format_pval,
+    if len(display_df) == 0 and min_hits > 1:
+        st.info(
+            'No matching genes had >= 2 input knockouts; uncheck "Only common hits (>= 2 KOs)" to view all.'
+        )
+    else:
+        styled_df = display_df.style.format(
+            {
+                "input_ko_pct": "{:.1f}%",
+                "bg_ko_pct": "{:.1f}%",
+                "odds_ratio": "{:.2f}",
+                "pvalue": _format_pval,
+                "fdr_bh": _format_pval,
+            }
+        )
+        col_cfg = {
+            "input_ko_pct": st.column_config.Column("input_ko_%"),
+            "bg_ko_pct": st.column_config.Column("bg_ko_%"),
         }
-    )
-    col_cfg = {
-        "input_ko_pct": st.column_config.Column("input_ko_%"),
-        "bg_ko_pct": st.column_config.Column("bg_ko_%"),
-    }
 
-    st.dataframe(
-        styled_df,
-        hide_index=True,
-        width="stretch",
-        column_config=col_cfg,
-    )
+        st.dataframe(
+            styled_df,
+            hide_index=True,
+            width="stretch",
+            column_config=col_cfg,
+        )
 
     st.download_button(
-        f"Download all {res['n_genes']:,} downstream affected genes Fisher's exact results",
-        data=lambda fn=filename: build_downstream_ko_results_csv(
-            fn, target_genes_upper_key, custom_bg_upper_key
+        dl_label,
+        data=lambda fn=filename, only_in=only_input_genes: build_downstream_ko_results_csv(
+            fn, target_genes_upper_key, custom_bg_upper_key, only_input_genes=only_in
         ),
-        file_name=download_name,
+        file_name=dl_name,
         mime="text/csv",
         key=f"downstream-download-{tab_key}",
         on_click="ignore",
