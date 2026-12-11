@@ -17,6 +17,7 @@ import streamlit as st
 from scipy import stats as scistats
 from scipy.optimize import minimize
 from scipy.special import expit
+from scipy.stats import hypergeom
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import average_precision_score, roc_auc_score
 from sklearn.model_selection import StratifiedKFold
@@ -75,6 +76,8 @@ CELLGEMMA_PARTS = (
 )
 CELLGEMMA_UMAP_FILE = "CellGemma_E4B.gene_symbols.UMAP.csv"
 PROPORTIONS_FILE = "gene_symbol_summarized_proportions.csv"
+K562_KO_PERT_FILE = "CellGemma_E4B.k562_cell0_ko_top200.npz"
+TAHOE_DRUGS_PERT_FILE = "CellGemma_E4B.tahoe_cell0_drugs_top200.npz"
 
 
 def _cpu_info_str():
@@ -395,6 +398,298 @@ def build_genome_wide_predictions_csv(target_genes_key, background_genes_key, mo
     return probas.to_csv(index=False).encode("utf-8")
 
 
+@st.cache_resource
+def load_perturbation_dataset(filename):
+    """Load precomputed Stage 1 top-100 up / top-100 down uint16 perturbation indices."""
+    path = os.path.join(embedding_file_path_processed, filename)
+    if not os.path.exists(path):
+        return None
+    with np.load(path, allow_pickle=False) as d:
+        perturbations = d["perturbations"].astype(str)
+        genes_bg = d["genes_bg"].astype(str)
+        up_idx = np.ascontiguousarray(d["up_idx"], dtype=np.uint16)
+        down_idx = np.ascontiguousarray(d["down_idx"], dtype=np.uint16)
+        pad_id = int(d["pad_id"])
+        chembl_ids = d["chembl_ids"].astype(str) if "chembl_ids" in d.files else None
+        smiles = d["smiles"].astype(str) if "smiles" in d.files else None
+
+    n_genes = len(genes_bg)
+    up_safe = np.where(up_idx == pad_id, n_genes, up_idx).astype(np.uint16)
+    down_safe = np.where(down_idx == pad_id, n_genes, down_idx).astype(np.uint16)
+    up_n_full = (up_idx != pad_id).sum(axis=1).astype(np.int32)
+    down_n_full = (down_idx != pad_id).sum(axis=1).astype(np.int32)
+    for arr in (up_idx, down_idx, up_safe, down_safe, up_n_full, down_n_full):
+        arr.setflags(write=False)
+
+    return {
+        "perturbations": perturbations,
+        "genes_bg": genes_bg,
+        "gene_to_idx": {g: i for i, g in enumerate(genes_bg)},
+        "up_idx": up_idx,
+        "down_idx": down_idx,
+        "up_safe": up_safe,
+        "down_safe": down_safe,
+        "up_n_full": up_n_full,
+        "down_n_full": down_n_full,
+        "pad_id": pad_id,
+        "chembl_ids": chembl_ids,
+        "smiles": smiles,
+    }
+
+
+def _vectorized_odds_ratio(k, m_target, n_list, n_total):
+    a = k.astype(np.float64)
+    b = (m_target - k).astype(np.float64)
+    c = (n_list - k).astype(np.float64)
+    d = np.maximum(0.0, (n_total - m_target - n_list + k).astype(np.float64))
+    denom = b * c
+    out = np.zeros_like(a)
+    pos = a > 0
+    finite = pos & (denom > 0)
+    out[finite] = (a[finite] * d[finite]) / denom[finite]
+    out[pos & (denom == 0)] = np.inf
+    return out
+
+
+def _format_matched_genes(idx_rows, row_indices, in_tgt, genes_bg, pad_id):
+    out = []
+    for r in row_indices:
+        hits = [str(genes_bg[j]) for j in idx_rows[r] if j != pad_id and in_tgt[j]]
+        out.append(", ".join(hits))
+    return out
+
+
+@st.cache_data
+def run_perturbation_fisher_screen(filename, target_genes_upper_key, custom_bg_upper_key):
+    """Vectorized one-sided Fisher's exact (hypergeometric) test over up and down DEG lists."""
+    t0 = time.perf_counter()
+    ds = load_perturbation_dataset(filename)
+    if ds is None:
+        return None
+
+    genes_bg = ds["genes_bg"]
+    gene_to_idx = ds["gene_to_idx"]
+    n_genes_total = len(genes_bg)
+    up_safe = ds["up_safe"]
+    down_safe = ds["down_safe"]
+    n_perts = len(ds["perturbations"])
+
+    if custom_bg_upper_key is None:
+        n_bg = n_genes_total
+        valid_bg_ids = None
+        n_up = ds["up_n_full"]
+        n_dn = ds["down_n_full"]
+        tgt_ids = np.array(
+            [gene_to_idx[g] for g in target_genes_upper_key if g in gene_to_idx],
+            dtype=np.int32,
+        )
+    else:
+        bg_ids = np.array(
+            [gene_to_idx[g] for g in custom_bg_upper_key if g in gene_to_idx],
+            dtype=np.int32,
+        )
+        n_bg = len(bg_ids)
+        if n_bg == 0:
+            return {"empty": True, "n_target_matched": 0, "n_bg": 0, "n_perts": n_perts}
+        in_bg = np.zeros(n_genes_total + 1, dtype=np.bool_)
+        in_bg[bg_ids] = True
+        n_up = in_bg[up_safe].sum(axis=1, dtype=np.int32)
+        n_dn = in_bg[down_safe].sum(axis=1, dtype=np.int32)
+        valid_bg_ids = set(bg_ids.tolist())
+        tgt_ids = np.array(
+            [
+                gene_to_idx[g]
+                for g in target_genes_upper_key
+                if g in gene_to_idx and gene_to_idx[g] in valid_bg_ids
+            ],
+            dtype=np.int32,
+        )
+
+    m_target = len(tgt_ids)
+    if m_target == 0 or m_target >= n_bg:
+        return {"empty": True, "n_target_matched": m_target, "n_bg": n_bg, "n_perts": n_perts}
+
+    in_tgt = np.zeros(n_genes_total + 1, dtype=np.bool_)
+    in_tgt[tgt_ids] = True
+
+    k_up = in_tgt[up_safe].sum(axis=1, dtype=np.int32)
+    k_dn = in_tgt[down_safe].sum(axis=1, dtype=np.int32)
+
+    p_up = np.ones(n_perts, dtype=np.float64)
+    p_dn = np.ones(n_perts, dtype=np.float64)
+    m_up = (k_up > 0) & (n_up > 0)
+    m_dn = (k_dn > 0) & (n_dn > 0)
+    if np.any(m_up):
+        p_up[m_up] = hypergeom.sf(k_up[m_up] - 1, n_bg, m_target, n_up[m_up])
+    if np.any(m_dn):
+        p_dn[m_dn] = hypergeom.sf(k_dn[m_dn] - 1, n_bg, m_target, n_dn[m_dn])
+
+    # Benjamini-Hochberg FDR across all 2 * P directional Fisher tests
+    fdr_all = multitest.multipletests(np.concatenate([p_up, p_dn]), method="fdr_bh")[1]
+    fdr_up = fdr_all[:n_perts]
+    fdr_dn = fdr_all[n_perts:]
+
+    or_up = _vectorized_odds_ratio(k_up, m_target, n_up, n_bg)
+    or_dn = _vectorized_odds_ratio(k_dn, m_target, n_dn, n_bg)
+
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    print(
+        f"[cellgemma] Fisher screen {filename}: M={m_target}, N={n_bg:,}, P={n_perts:,} "
+        f"in {elapsed_ms:.1f} ms",
+        flush=True,
+    )
+    return {
+        "empty": False,
+        "n_target_matched": m_target,
+        "n_bg": n_bg,
+        "n_perts": n_perts,
+        "elapsed_ms": elapsed_ms,
+        "in_tgt": in_tgt,
+        "k_up": k_up,
+        "k_dn": k_dn,
+        "n_up": n_up,
+        "n_dn": n_dn,
+        "p_up": p_up,
+        "p_dn": p_dn,
+        "fdr_up": fdr_up,
+        "fdr_dn": fdr_dn,
+        "or_up": or_up,
+        "or_dn": or_dn,
+    }
+
+
+def build_perturbation_display_df(filename, res, mode="all", top_n=50):
+    ds = load_perturbation_dataset(filename)
+    perts = ds["perturbations"]
+    genes_bg = ds["genes_bg"]
+    pad_id = ds["pad_id"]
+    in_tgt = res["in_tgt"]
+    k_up, k_dn = res["k_up"], res["k_dn"]
+    n_up, n_dn = res["n_up"], res["n_dn"]
+    p_up, p_dn = res["p_up"], res["p_dn"]
+    fdr_up, fdr_dn = res["fdr_up"], res["fdr_dn"]
+    or_up, or_dn = res["or_up"], res["or_dn"]
+
+    if mode == "up":
+        order = np.lexsort((-or_up, -k_up, p_up))[:top_n]
+        is_up = np.ones(len(order), dtype=bool)
+    elif mode == "down":
+        order = np.lexsort((-or_dn, -k_dn, p_dn))[:top_n]
+        is_up = np.zeros(len(order), dtype=bool)
+    else:
+        best_p = np.minimum(p_up, p_dn)
+        best_k = np.where(p_up <= p_dn, k_up, k_dn)
+        best_or = np.where(p_up <= p_dn, or_up, or_dn)
+        order = np.lexsort((-best_or, -best_k, best_p))[:top_n]
+        is_up = p_up[order] < p_dn[order]
+
+    directions = []
+    overlaps = []
+    list_sizes = []
+    odds_ratios = []
+    pvals = []
+    fdrs = []
+    other_overlaps = []
+    matched_lists = []
+
+    for pos_i, idx in enumerate(order):
+        if mode == "up" or (mode == "all" and is_up[pos_i]):
+            d_label = "up (+)" if k_up[idx] > 0 else "none"
+            overlaps.append(int(k_up[idx]))
+            list_sizes.append(int(n_up[idx]))
+            odds_ratios.append(float(or_up[idx]))
+            pvals.append(float(p_up[idx]))
+            fdrs.append(float(fdr_up[idx]))
+            other_overlaps.append(int(k_dn[idx]))
+            hits = [str(genes_bg[j]) for j in ds["up_idx"][idx] if j != pad_id and in_tgt[j]]
+        else:
+            if mode == "all" and k_up[idx] > 0 and p_up[idx] == p_dn[idx]:
+                d_label = "both (tie)"
+            else:
+                d_label = "down (-)" if k_dn[idx] > 0 else "none"
+            overlaps.append(int(k_dn[idx]))
+            list_sizes.append(int(n_dn[idx]))
+            odds_ratios.append(float(or_dn[idx]))
+            pvals.append(float(p_dn[idx]))
+            fdrs.append(float(fdr_dn[idx]))
+            other_overlaps.append(int(k_up[idx]))
+            hits = [str(genes_bg[j]) for j in ds["down_idx"][idx] if j != pad_id and in_tgt[j]]
+        directions.append(d_label)
+        matched_lists.append(", ".join(hits))
+
+    is_drug = ds["chembl_ids"] is not None
+    cols = {}
+    cols["drug" if is_drug else "knockdown_gene"] = perts[order]
+    if is_drug:
+        cols["chembl_id"] = [
+            f"https://www.ebi.ac.uk/chembl/compound_report_card/{cid}/"
+            for cid in ds["chembl_ids"][order]
+        ]
+    cols["direction"] = directions
+    cols["overlap"] = overlaps
+    cols["list_size"] = list_sizes
+    cols["odds_ratio"] = odds_ratios
+    cols["pvalue"] = pvals
+    cols["fdr_bh"] = fdrs
+    cols["other_dir_overlap"] = other_overlaps
+    cols["matched_genes"] = matched_lists
+    return pd.DataFrame(cols)
+
+
+@st.cache_data
+def build_perturbation_results_csv(filename, target_genes_upper_key, custom_bg_upper_key):
+    ds = load_perturbation_dataset(filename)
+    res = run_perturbation_fisher_screen(filename, target_genes_upper_key, custom_bg_upper_key)
+    if ds is None or res is None or res.get("empty"):
+        return b""
+
+    p_up, p_dn = res["p_up"], res["p_dn"]
+    best_p = np.minimum(p_up, p_dn)
+    best_k = np.where(p_up <= p_dn, res["k_up"], res["k_dn"])
+    order = np.lexsort((-best_k, best_p))
+
+    direction = np.where(
+        p_up[order] < p_dn[order],
+        "up",
+        np.where(p_dn[order] < p_up[order], "down", "none"),
+    )
+    in_tgt = res["in_tgt"]
+    genes_bg = ds["genes_bg"]
+    pad_id = ds["pad_id"]
+
+    is_drug = ds["chembl_ids"] is not None
+    data = {"drug" if is_drug else "knockdown_gene": ds["perturbations"][order]}
+    if is_drug:
+        data["chembl_id"] = ds["chembl_ids"][order]
+        data["smiles"] = ds["smiles"][order]
+    data.update(
+        {
+            "best_direction": direction,
+            "best_pvalue": best_p[order],
+            "best_fdr_bh": np.where(
+                p_up[order] <= p_dn[order], res["fdr_up"][order], res["fdr_dn"][order]
+            ),
+            "up_overlap": res["k_up"][order],
+            "up_list_size": res["n_up"][order],
+            "up_odds_ratio": res["or_up"][order],
+            "up_pvalue": p_up[order],
+            "up_fdr_bh": res["fdr_up"][order],
+            "down_overlap": res["k_dn"][order],
+            "down_list_size": res["n_dn"][order],
+            "down_odds_ratio": res["or_dn"][order],
+            "down_pvalue": p_dn[order],
+            "down_fdr_bh": res["fdr_dn"][order],
+            "up_matched_genes": _format_matched_genes(
+                ds["up_idx"], order, in_tgt, genes_bg, pad_id
+            ),
+            "down_matched_genes": _format_matched_genes(
+                ds["down_idx"], order, in_tgt, genes_bg, pad_id
+            ),
+        }
+    )
+    return pd.DataFrame(data).to_csv(index=False).encode("utf-8")
+
+
 # Load cached shared resources
 all_gene_symbols, _, _ = load_cellgemma_embeddings()
 embedding_UMAP = get_file_with_cache(CELLGEMMA_UMAP_FILE)
@@ -433,6 +728,7 @@ Given a set of proteins, this tool seeks to answer these questions:
 * is there an enrichment of amino acid composition?
 * can amino acid composition, plus sequence length discriminate the input proteins from the rest of the proteome?
 * can the CellGemma-E4B gene embeddings, without finetuning, discriminate the input genes from the rest of the proteome?
+* which CellGemma-E4B predicted single-gene knockdowns (K562) or approved small-molecule drugs (Tahoe) upregulate or downregulate the input genes?
 
 Source code is on [github](https://github.com/leonfrench/polyprotein_stats)
 
@@ -748,3 +1044,118 @@ else:
         "components could not be imported in this environment: "
         + "; ".join(missing_components)
     )
+
+
+st.write(
+    """#### Predicted perturbation enrichment (CellGemma-E4B Stage 1)
+
+Using precomputed CellGemma-E4B Stage 1 predictions (top 100 upregulated and top 100 downregulated residual genes per perturbation),
+the tables below run vectorized one-sided Fisher's exact tests to identify gene knockdowns (K562 CRISPRi, 19,881 genes) and approved small-molecule drugs
+(Tahoe, 2,081 compounds at 0.5 uM) predicted to upregulate (+) or downregulate (-) the input gene set. Benjamini-Hochberg FDR is adjusted across all perturbations and both directions.
+
+"""
+)
+
+target_genes_upper_key = tuple(sorted({g.upper() for g in target_genes}))
+custom_bg_upper_key = (
+    None
+    if background_genes_text.strip() == ""
+    else tuple(sorted({g.upper() for g in background_genes}))
+)
+
+k562_pert_ds = load_perturbation_dataset(K562_KO_PERT_FILE)
+tahoe_pert_ds = load_perturbation_dataset(TAHOE_DRUGS_PERT_FILE)
+
+
+def _render_perturbation_tab(filename, tab_key, label_plural, download_name, is_drug=False):
+    res = run_perturbation_fisher_screen(filename, target_genes_upper_key, custom_bg_upper_key)
+    if res is None:
+        st.info(f"Precomputed perturbation file {filename} not found.")
+        return
+    if res.get("empty"):
+        st.warning(
+            f"Provide at least one target gene present in the {res['n_bg']:,} background genes "
+            f"(and fewer than the full background) to run perturbation enrichment."
+        )
+        return
+
+    best_p = np.minimum(res["p_up"], res["p_dn"])
+    best_fdr = np.where(res["p_up"] <= res["p_dn"], res["fdr_up"], res["fdr_dn"])
+    n_p01 = int((best_p < 0.01).sum())
+    n_fdr05 = int((best_fdr < 0.05).sum())
+
+    st.caption(
+        f"Matched {res['n_target_matched']}/{len(target_genes_upper_key)} target genes in "
+        f"{res['n_bg']:,} background genes | {res['n_perts']:,} {label_plural} tested in "
+        f"{res['elapsed_ms']:.1f} ms | p < 0.01: {n_p01:,} | FDR < 0.05: {n_fdr05:,}"
+    )
+
+    dir_choice = st.radio(
+        "Direction filter",
+        options=["All (best direction)", "Upregulating (+)", "Downregulating (-)"],
+        horizontal=True,
+        key=f"pert-dir-{tab_key}",
+        label_visibility="collapsed",
+    )
+    mode = (
+        "up"
+        if dir_choice == "Upregulating (+)"
+        else ("down" if dir_choice == "Downregulating (-)" else "all")
+    )
+
+    display_df = build_perturbation_display_df(filename, res, mode=mode, top_n=50)
+    col_cfg = {
+        "odds_ratio": st.column_config.NumberColumn("odds_ratio", format="%.2f"),
+        "pvalue": st.column_config.NumberColumn("pvalue", format="%.2e"),
+        "fdr_bh": st.column_config.NumberColumn("fdr_bh", format="%.2e"),
+    }
+    if is_drug:
+        col_cfg["chembl_id"] = st.column_config.LinkColumn(
+            "chembl_id",
+            display_text=r".*/(CHEMBL\d+)/",
+        )
+
+    st.dataframe(
+        display_df,
+        hide_index=True,
+        width="stretch",
+        column_config=col_cfg,
+    )
+
+    st.download_button(
+        f"Download all {res['n_perts']:,} {label_plural} Fisher's exact results",
+        data=lambda fn=filename: build_perturbation_results_csv(
+            fn, target_genes_upper_key, custom_bg_upper_key
+        ),
+        file_name=download_name,
+        mime="text/csv",
+        key=f"pert-download-{tab_key}",
+        on_click="ignore",
+    )
+
+
+if k562_pert_ds is not None or tahoe_pert_ds is not None:
+    tab_k562, tab_tahoe = st.tabs(
+        [
+            "Gene knockdowns (K562, 19,881 genes)",
+            "Approved drugs (Tahoe, 2,081 drugs)",
+        ]
+    )
+    with tab_k562:
+        _render_perturbation_tab(
+            K562_KO_PERT_FILE,
+            tab_key="k562-ko",
+            label_plural="gene knockdowns",
+            download_name="cellgemma_k562_knockdowns_fisher.csv",
+            is_drug=False,
+        )
+    with tab_tahoe:
+        _render_perturbation_tab(
+            TAHOE_DRUGS_PERT_FILE,
+            tab_key="tahoe-drugs",
+            label_plural="approved drugs",
+            download_name="cellgemma_tahoe_drugs_fisher.csv",
+            is_drug=True,
+        )
+else:
+    st.info("Precomputed Stage 1 perturbation files were not found in data/processed.")
