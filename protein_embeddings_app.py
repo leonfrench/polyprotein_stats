@@ -412,6 +412,8 @@ def load_perturbation_dataset(filename):
         pad_id = int(d["pad_id"])
         chembl_ids = d["chembl_ids"].astype(str) if "chembl_ids" in d.files else None
         smiles = d["smiles"].astype(str) if "smiles" in d.files else None
+        drug_class = d["drug_class"].astype(str) if "drug_class" in d.files else None
+        atc_codes = d["atc_codes"].astype(str) if "atc_codes" in d.files else None
 
     n_genes = len(genes_bg)
     up_safe = np.where(up_idx == pad_id, n_genes, up_idx).astype(np.uint16)
@@ -467,6 +469,8 @@ def load_perturbation_dataset(filename):
         "pad_id": pad_id,
         "chembl_ids": chembl_ids,
         "smiles": smiles,
+        "drug_class": drug_class,
+        "atc_codes": atc_codes,
     }
 
 
@@ -746,6 +750,8 @@ def build_perturbation_display_df(
     cols = {}
     cols["drug" if is_drug else "knockdown_gene"] = perts[order]
     if is_drug:
+        if ds.get("drug_class") is not None:
+            cols["drug_class"] = ds["drug_class"][order]
         cols["chembl_id"] = [
             f"https://www.ebi.ac.uk/chembl/compound_report_card/{cid}/"
             for cid in ds["chembl_ids"][order]
@@ -798,6 +804,10 @@ def build_perturbation_results_csv(
     is_drug = ds["chembl_ids"] is not None
     data = {"drug" if is_drug else "knockdown_gene": ds["perturbations"][order]}
     if is_drug:
+        if ds.get("drug_class") is not None:
+            data["drug_class"] = ds["drug_class"][order]
+        if ds.get("atc_codes") is not None:
+            data["atc_code"] = ds["atc_codes"][order]
         data["chembl_id"] = ds["chembl_ids"][order]
         data["smiles"] = ds["smiles"][order]
     data.update(
@@ -1509,7 +1519,7 @@ st.write(
 Using precomputed CellGemma-E4B Stage 1 predictions (top 100 upregulated and top 100 downregulated residual genes per perturbation),
 the tabs below run vectorized one-sided Fisher's exact tests in up (+), down (-), and combined either-direction (deduplicated full top 200) modes:
 (1) upstream K562 gene knockdowns (19,881 genes) that disrupt the input gene set, (2) common downstream genes (18,238 genes) most affected when the input genes themselves are knocked out in K562,
-and (3) approved small-molecule drugs (Tahoe, 2,081 compounds at 0.5 uM) that disrupt the input gene set.
+and (3) approved small-molecule drugs (Tahoe, 2,081 compounds at 0.5 uM, annotated with broad WHO ATC / ChEMBL drug classes) that disrupt the input gene set.
 
 """
 )
