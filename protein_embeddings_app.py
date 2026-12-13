@@ -768,6 +768,80 @@ def build_perturbation_display_df(
     return pd.DataFrame(cols)
 
 
+def build_drug_class_auroc_df(filename, res, mode="all", min_class_size=5):
+    """Compute AUROC and two-sided Mann-Whitney U enrichment for broad drug classes
+    against the ranked drug perturbation list in the active direction mode."""
+    ds = load_perturbation_dataset(filename)
+    if ds is None or ds.get("drug_class") is None:
+        return None
+
+    perts = ds["perturbations"]
+    drug_classes = ds["drug_class"]
+    if mode == "up":
+        active_p, active_k = res["p_up"], res["k_up"]
+    elif mode == "down":
+        active_p, active_k = res["p_dn"], res["k_dn"]
+    elif mode == "either":
+        active_p, active_k = res["p_ei"], res["k_ei"]
+    else:
+        active_p = np.minimum(res["p_up"], res["p_dn"])
+        active_k = np.where(res["p_up"] <= res["p_dn"], res["k_up"], res["k_dn"])
+
+    # Higher score = more significantly enriched near the top of the ranked drugs table
+    score = -active_p
+    all_tied = bool(np.all(score == score[0]))
+
+    rows = []
+    for cls_name in sorted(set(drug_classes.tolist())):
+        if cls_name == "Unclassified":
+            continue
+        mask = drug_classes == cls_name
+        n_drugs = int(mask.sum())
+        if n_drugs < min_class_size or n_drugs >= len(drug_classes):
+            continue
+        idx = np.flatnonzero(mask)
+        hit_idx = idx[active_k[idx] > 0]
+        if all_tied:
+            auc = 0.5
+            pv = 1.0
+        else:
+            auc = float(roc_auc_score(mask, score))
+            pv = float(
+                scistats.mannwhitneyu(
+                    score[mask], score[~mask], alternative="two-sided"
+                ).pvalue
+            )
+            if np.isnan(pv):
+                pv = 1.0
+        if len(hit_idx) > 0:
+            hit_order = hit_idx[np.lexsort((-active_k[hit_idx], active_p[hit_idx]))]
+            top_drugs = ", ".join(perts[hit_order[:5]])
+        else:
+            top_drugs = ""
+        rows.append(
+            {
+                "drug_class": cls_name,
+                "n_drugs": n_drugs,
+                "n_overlap": int(len(hit_idx)),
+                "auroc": auc,
+                "pvalue": pv,
+                "top_drugs": top_drugs,
+            }
+        )
+
+    if not rows:
+        return pd.DataFrame(
+            columns=["drug_class", "n_drugs", "n_overlap", "auroc", "pvalue", "fdr_bh", "top_drugs"]
+        )
+
+    df = pd.DataFrame(rows)
+    df["fdr_bh"] = multitest.multipletests(df["pvalue"].to_numpy(), method="fdr_bh")[1]
+    df = df[
+        ["drug_class", "n_drugs", "n_overlap", "auroc", "pvalue", "fdr_bh", "top_drugs"]
+    ].sort_values(["auroc", "pvalue"], ascending=[False, True], kind="mergesort")
+    return df.reset_index(drop=True)
+
+
 @st.cache_data
 def build_perturbation_results_csv(
     filename, target_genes_upper_key, custom_bg_upper_key, only_input_genes=False
@@ -1677,6 +1751,38 @@ def _render_perturbation_tab(filename, tab_key, label_plural, download_name, is_
         key=f"pert-download-{tab_key}",
         on_click="ignore",
     )
+
+    if is_drug:
+        class_df = build_drug_class_auroc_df(filename, active_res, mode=mode, min_class_size=5)
+        if class_df is not None and len(class_df) > 0:
+            st.write("##### Drug class enrichment (AUROC across ranked drugs)")
+            n_cls_p05 = int((class_df["pvalue"] < 0.05).sum())
+            n_cls_fdr05 = int((class_df["fdr_bh"] < 0.05).sum())
+            st.caption(
+                f"{len(class_df)} broad drug classes with >= 5 drugs (excluding Unclassified) "
+                f"tested via AUROC and two-sided Mann-Whitney U against the ranked drugs above | "
+                f"p < 0.05: {n_cls_p05} | FDR < 0.05: {n_cls_fdr05}"
+            )
+            styled_cls = class_df.style.format(
+                {
+                    "auroc": "{:.3f}",
+                    "pvalue": _format_pval,
+                    "fdr_bh": _format_pval,
+                }
+            )
+            st.dataframe(
+                styled_cls,
+                hide_index=True,
+                width="stretch",
+            )
+            st.download_button(
+                f"Download all {len(class_df)} drug class AUROC results",
+                data=lambda df=class_df: df.to_csv(index=False).encode("utf-8"),
+                file_name=f"cellgemma_tahoe_drug_classes_auroc_{mode}.csv",
+                mime="text/csv",
+                key=f"pert-class-download-{tab_key}-{mode}",
+                on_click="ignore",
+            )
 
 
 def _render_downstream_ko_tab(filename, tab_key, download_name):
