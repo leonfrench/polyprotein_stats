@@ -836,9 +836,14 @@ def build_drug_class_auroc_df(filename, res, mode="all", min_class_size=5):
 
     df = pd.DataFrame(rows)
     df["fdr_bh"] = multitest.multipletests(df["pvalue"].to_numpy(), method="fdr_bh")[1]
-    df = df[
+    auroc_arr = df["auroc"].to_numpy()
+    pval_arr = df["pvalue"].to_numpy()
+    sign = np.where(auroc_arr > 0.5, 1.0, np.where(auroc_arr < 0.5, -1.0, 0.0))
+    signed_logp = sign * (-np.log10(np.clip(pval_arr, 1e-300, 1.0)))
+    order = np.lexsort((-auroc_arr, -signed_logp))
+    df = df.iloc[order][
         ["drug_class", "n_drugs", "n_overlap", "auroc", "pvalue", "fdr_bh", "top_drugs"]
-    ].sort_values(["auroc", "pvalue"], ascending=[False, True], kind="mergesort")
+    ]
     return df.reset_index(drop=True)
 
 
